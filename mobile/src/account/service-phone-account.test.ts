@@ -569,7 +569,8 @@ it('keeps nothing of a deleted account on the phone', async () => {
   const account = await signedInApp()
   service.deletionAnswer = async () => ((service.online = false), deleted())
   await account.startDeletion('alex@example.com')
-  expect(device.keychain.size + device.storage.size).toBe(0)
+  // The mark for clearing up goes last.
+  await vi.waitFor(() => expect(device.keychain.size + device.storage.size).toBe(0))
   expect(requestsTo('logout')).toBe(0)
 })
 
