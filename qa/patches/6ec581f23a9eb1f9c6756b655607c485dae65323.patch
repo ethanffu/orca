@@ -1,0 +1,2348 @@
+diff --git a/src/main/ipc/wsl/wsl-move-driver-wiring.ts b/src/main/ipc/wsl/wsl-move-driver-wiring.ts
+index ad44a033edb19bd5b54f98cda19e6dd391177ffa..7e77b204239ee8d42c54fceff37e772ac6e27043 100644
+--- a/src/main/ipc/wsl/wsl-move-driver-wiring.ts
++++ b/src/main/ipc/wsl/wsl-move-driver-wiring.ts
+@@ -193,6 +193,20 @@ export function createWslMoveDriverDeps(
+     connectHost: (distro) => connectWslMoveHost(userDataPath, distro, hostConnect),
+     isDistroRegistered: (distro, distroGuid) => isWslDistroRegistered(distro, distroGuid),
+     exportManifest: (request) => exportWslMoveManifest(store, request),
++    crossProjectRows: () => ({
++      automations: store.listAutomations(),
++      runs: store.listAutomationRuns(),
++      lineage: [
++        ...Object.values(store.getAllWorktreeLineage()).map((row) => ({
++          child: row.worktreeId,
++          parent: row.parentWorktreeId
++        })),
++        ...Object.values(store.getAllWorkspaceLineage()).map((row) => ({
++          child: row.childWorkspaceKey,
++          parent: row.parentWorkspaceKey
++        }))
++      ]
++    }),
+     ...wslMoveMappedDrivePorts(store),
+     gateInputs: (scope) => collectWslMoveGateInputs(facts, scope),
+     refreshTerminals: () => runtime.wslMoveTerminals.refresh(),
+diff --git a/src/main/persistence/migrating-orcad-catalog/source/catalog/orcad-source-export.ts b/src/main/persistence/migrating-orcad-catalog/source/catalog/orcad-source-export.ts
+index 305a73dfa015c207eac5b0f2f99c79c6a4bf3cdf..9950d164373f575a1c0dce2e632b0d47f1c812d6 100644
+--- a/src/main/persistence/migrating-orcad-catalog/source/catalog/orcad-source-export.ts
++++ b/src/main/persistence/migrating-orcad-catalog/source/catalog/orcad-source-export.ts
+@@ -19,7 +19,10 @@ import {
+   collectOrcadMigrationSourceDormantState,
+   type OrcadMigrationSourceDormantInspection
+ } from '../dormancy/orcad-source-dormant-state'
+-import { readOrcadMigrationSourceScrollbackChunk } from '../scrollback/orcad-source-scrollback-state'
++import {
++  type OrcadMigrationScrollbackReading,
++  readOrcadMigrationSourceScrollbackChunk
++} from '../scrollback/orcad-source-scrollback-state'
+ import {
+   createOrcadMigrationDeltaView,
+   type OrcadMigrationDeltaView
+@@ -65,7 +68,7 @@ export class OrcadSourceExportPersistence {
+     source: OrcadMigrationManifestSource,
+     catalog: OrcadMigrationCatalogPayload,
+     destinationEnvironmentId?: string,
+-    daemonHistoryLeaf?: (tabId: string, leafId: string) => boolean
++    scrollback?: OrcadMigrationScrollbackReading
+   ): OrcadMigrationSourceDormantInspection {
+     const runtime = this[orcadSourceExportContext]
+     return collectOrcadMigrationSourceDormantState(
+@@ -74,7 +77,7 @@ export class OrcadSourceExportPersistence {
+       catalog,
+       runtime.terminalScrollbackSnapshotStorage,
+       destinationEnvironmentId,
+-      daemonHistoryLeaf
++      scrollback
+     )
+   }
+ 
+diff --git a/src/main/persistence/migrating-orcad-catalog/source/dormancy/orcad-source-dormant-state.ts b/src/main/persistence/migrating-orcad-catalog/source/dormancy/orcad-source-dormant-state.ts
+index 9cd73505d4946f0bb2530fe02033294029f3dc41..63f081361086b564ede0a63f51345e0eab6d8412 100644
+--- a/src/main/persistence/migrating-orcad-catalog/source/dormancy/orcad-source-dormant-state.ts
++++ b/src/main/persistence/migrating-orcad-catalog/source/dormancy/orcad-source-dormant-state.ts
+@@ -75,8 +75,7 @@ export function collectOrcadMigrationSourceDormantState(
+   catalog: OrcadMigrationCatalogPayload,
+   storage?: TerminalScrollbackSnapshotStorage,
+   destinationEnvironmentId?: string,
+-  /** A WSL move's slept panes; see `projectOrcadMigrationSessionScrollback`. */
+-  daemonHistoryLeaf?: (tabId: string, leafId: string) => boolean
++  scrollback?: Parameters<typeof collectOrcadMigrationSourceWorkspaceSession>[5]
+ ): OrcadMigrationSourceDormantInspection {
+   const scope = createOrcadMigrationExportScope({ source, catalog, repos: state.repos })
+   assertNoCrossStoreLinkedWorkspaceInMove(state, (childKey) =>
+@@ -192,7 +191,7 @@ export function collectOrcadMigrationSourceDormantState(
+     catalog,
+     storage,
+     leaveBehind,
+-    daemonHistoryLeaf
++    scrollback
+   )
+   const blockedSessionItems = [...workspaceSession.blockedItems]
+   const automationState = collectOrcadMigrationSourceAutomationState(state, source, catalog)
+diff --git a/src/main/persistence/migrating-orcad-catalog/source/scrollback/orcad-source-scrollback-state.ts b/src/main/persistence/migrating-orcad-catalog/source/scrollback/orcad-source-scrollback-state.ts
+index b16f736c59d4a04ccfd2f4bab672911864da6bc9..036cba32eb78750981507c3caa52199ba99444a2 100644
+--- a/src/main/persistence/migrating-orcad-catalog/source/scrollback/orcad-source-scrollback-state.ts
++++ b/src/main/persistence/migrating-orcad-catalog/source/scrollback/orcad-source-scrollback-state.ts
+@@ -16,6 +16,10 @@ import {
+ } from '../../../../pty/scrollback/terminal-scrollback-snapshots'
+ import { compareKeys } from '../catalog/orcad-source-key-order'
+ 
++/** The whole move's limit, not one tab's. */
++export const ORCAD_MIGRATION_SCROLLBACK_OVER_LIMIT =
++  'more saved terminal history than one move carries: close some terminal tabs'
++
+ export type ProjectedOrcadMigrationScrollback = {
+   session: WorkspaceSessionState
+   snapshots: OrcadMigrationTerminalScrollbackSnapshot[]
+@@ -23,6 +27,26 @@ export type ProjectedOrcadMigrationScrollback = {
+   leftBehindItems: string[]
+ }
+ 
++type ScrollbackDigest = { sha256: string; byteLength: number }
++
++/**
++ * Digests one check's exports share, so its history is read and hashed once. A saved file may be
++ * rewritten later: an export that is journaled or sent must never be given one.
++ */
++export type OrcadMigrationScrollbackDigests = Map<
++  string,
++  ScrollbackDigest & { buffer?: string; sourceRef?: string }
++>
++
++export type OrcadMigrationScrollbackReading = {
++  /**
++   * A WSL move's panes whose daemon checkpoint travels as a `terminal-history` blob: the host's
++   * daemon restores it, so no renderer snapshot or ref may also paint it.
++   */
++  daemonHistoryLeaf?: (tabId: string, leafId: string) => boolean
++  digests?: OrcadMigrationScrollbackDigests
++}
++
+ export function hasDuplicateOrcadMigrationScrollbackDescriptors(
+   snapshots: readonly OrcadMigrationTerminalScrollbackSnapshot[]
+ ): boolean {
+@@ -44,18 +68,23 @@ export function projectOrcadMigrationSessionScrollback(
+   storage?: TerminalScrollbackSnapshotStorage,
+   /** "Move anyway" can retain untransferable history while moving its pane. */
+   leaveBehind = false,
+-  /**
+-   * A WSL move's panes whose daemon checkpoint travels as a `terminal-history` blob: the host's
+-   * daemon restores it, so no renderer snapshot or ref may also paint it.
+-   */
+-  daemonHistoryLeaf?: (tabId: string, leafId: string) => boolean
++  { daemonHistoryLeaf, digests }: OrcadMigrationScrollbackReading = {}
+ ): ProjectedOrcadMigrationScrollback {
+-  const projected = structuredClone(session)
++  // Copied without its inline history, which can run to hundreds of megabytes and is dropped below.
++  const projected = structuredClone({
++    ...session,
++    terminalLayoutsByTabId: Object.fromEntries(
++      Object.entries(session.terminalLayoutsByTabId ?? {}).map(
++        ([tabId, { buffersByLeafId: _inline, ...layout }]) => [tabId, layout]
++      )
++    ),
++    localOnlyScrollbackByTabId: undefined
++  })
+   const snapshots: OrcadMigrationTerminalScrollbackSnapshot[] = []
+   const blockedItems: string[] = []
+   const leftBehindItems: string[] = []
+   let totalBytes = 0
+-  for (const [tabId, layout] of Object.entries(projected.terminalLayoutsByTabId ?? {})) {
++  for (const [tabId, layout] of Object.entries(projected.terminalLayoutsByTabId)) {
+     const sourceLayout = session.terminalLayoutsByTabId[tabId]
+     const localOnly = session.localOnlyScrollbackByTabId?.[tabId]
+     const refs: Record<string, string> = {}
+@@ -72,16 +101,18 @@ export function projectOrcadMigrationSessionScrollback(
+       const buffer = inlineLeafBuffer(localOnly, sourceLayout.buffersByLeafId, leafId)
+       const sourceRef = sourceLayout.scrollbackRefsByLeafId?.[leafId]
+       const ref = buffer ? makeTerminalScrollbackSnapshotRef(tabId, leafId) : sourceRef
+-      const bytes = buffer
+-        ? Buffer.from(buffer, 'utf8')
+-        : sourceRef
+-          ? readTerminalScrollbackStoredSnapshotSync(sourceRef, storage)
+-          : 'absent'
+-      if (bytes === 'absent') {
++      const digest = leafScrollbackDigest({ tabId, leafId, buffer, sourceRef }, digests, () =>
++        buffer
++          ? Buffer.from(buffer, 'utf8')
++          : sourceRef
++            ? readTerminalScrollbackStoredSnapshotSync(sourceRef, storage)
++            : 'absent'
++      )
++      if (digest === 'absent') {
+         // Nothing was saved, so the pane moves with no history to lose.
+         continue
+       }
+-      if (!ref || !bytes || bytes.length > TERMINAL_SCROLLBACK_STORE_BYTE_LIMIT) {
++      if (!ref || !digest) {
+         ;(leaveBehind ? leftBehindItems : blockedItems).push(
+           `saved terminal history Orca could not read for tab ${tabId}`
+         )
+@@ -90,22 +121,21 @@ export function projectOrcadMigrationSessionScrollback(
+       if (
+         leaveBehind &&
+         (snapshots.length + 1 > MAX_ORCAD_MIGRATION_SCROLLBACK_SNAPSHOTS ||
+-          totalBytes + bytes.length > MAX_ORCAD_MIGRATION_SCROLLBACK_TOTAL_BYTES)
++          totalBytes + digest.byteLength > MAX_ORCAD_MIGRATION_SCROLLBACK_TOTAL_BYTES)
+       ) {
+         leftBehindItems.push(`saved terminal history over the move's limit for tab ${tabId}`)
+         continue
+       }
+-      totalBytes += bytes.length
++      totalBytes += digest.byteLength
+       refs[leafId] = ref
+       snapshots.push({
+         tabId,
+         leafId,
+         ref,
+-        sha256: createHash('sha256').update(bytes).digest('hex'),
+-        byteLength: bytes.length
++        sha256: digest.sha256,
++        byteLength: digest.byteLength
+       })
+     }
+-    delete layout.buffersByLeafId
+     if (Object.keys(refs).length > 0) {
+       layout.scrollbackRefsByLeafId = refs
+     } else {
+@@ -118,7 +148,7 @@ export function projectOrcadMigrationSessionScrollback(
+     snapshots.length > MAX_ORCAD_MIGRATION_SCROLLBACK_SNAPSHOTS ||
+     totalBytes > MAX_ORCAD_MIGRATION_SCROLLBACK_TOTAL_BYTES
+   ) {
+-    blockedItems.push('more saved terminal history than one move carries: close some terminal tabs')
++    blockedItems.push(ORCAD_MIGRATION_SCROLLBACK_OVER_LIMIT)
+   }
+   snapshots.sort((left, right) =>
+     compareKeys(`${left.tabId}\0${left.leafId}`, `${right.tabId}\0${right.leafId}`)
+@@ -126,6 +156,33 @@ export function projectOrcadMigrationSessionScrollback(
+   return { session: projected, snapshots, blockedItems, leftBehindItems }
+ }
+ 
++/** `'absent'` when nothing was saved; null when it can't be read or is too large. */
++function leafScrollbackDigest(
++  leaf: { tabId: string; leafId: string; buffer?: string; sourceRef?: string },
++  digests: OrcadMigrationScrollbackDigests | undefined,
++  read: () => Buffer | 'absent' | null
++): ScrollbackDigest | 'absent' | null {
++  const { buffer, sourceRef } = leaf
++  const key = `${leaf.tabId}\0${leaf.leafId}`
++  const known = digests?.get(key)
++  if (known && known.buffer === buffer && known.sourceRef === sourceRef) {
++    return known
++  }
++  const bytes = read()
++  if (bytes === 'absent') {
++    return 'absent'
++  }
++  if (!bytes || bytes.length > TERMINAL_SCROLLBACK_STORE_BYTE_LIMIT) {
++    return null
++  }
++  const digest = {
++    sha256: createHash('sha256').update(bytes).digest('hex'),
++    byteLength: bytes.length
++  }
++  digests?.set(key, { ...digest, buffer, sourceRef })
++  return digest
++}
++
+ export function readOrcadMigrationSourceScrollbackChunk(args: {
+   state: PersistedState
+   descriptor: OrcadMigrationTerminalScrollbackSnapshot
+diff --git a/src/main/persistence/migrating-orcad-catalog/source/sessions/orcad-source-workspace-session-eligibility.ts b/src/main/persistence/migrating-orcad-catalog/source/sessions/orcad-source-workspace-session-eligibility.ts
+index dadc1387090cfac432695adc3aac915b1377332b..85cb5698acee9986a962d476851812edac33baf2 100644
+--- a/src/main/persistence/migrating-orcad-catalog/source/sessions/orcad-source-workspace-session-eligibility.ts
++++ b/src/main/persistence/migrating-orcad-catalog/source/sessions/orcad-source-workspace-session-eligibility.ts
+@@ -1,3 +1,4 @@
++import type { Tab } from '../../../../../shared/workspace-layout/tab-groups/tab-types'
+ import { isWorkspaceKey } from '../../../../../shared/workspace/identity/workspace-scope'
+ import { LOCAL_EXECUTION_HOST_ID } from '../../../../../shared/execution-host/execution-host'
+ import type { SleepingAgentSessionRecord } from '../../../../../shared/agent-session/lifecycle/agent-session-resume'
+@@ -173,15 +174,20 @@ export function projectSessionToDestination(
+   session: WorkspaceSessionState,
+   scope: OrcadMigrationSourceScope
+ ): WorkspaceSessionState {
+-  const projected = structuredClone(session)
+-  for (const tabs of Object.values(projected.unifiedTabs ?? {})) {
+-    for (const tab of tabs) {
+-      if (tab.executionHostId === scope.hostId) {
+-        tab.executionHostId = LOCAL_EXECUTION_HOST_ID
+-      }
+-    }
++  if (!session.unifiedTabs) {
++    return session
+   }
+-  return projected
++  const unifiedTabs = Object.fromEntries(
++    Object.entries(session.unifiedTabs).map(([key, tabs]) => [
++      key,
++      tabs.map((tab): Tab =>
++        tab.executionHostId === scope.hostId
++          ? { ...tab, executionHostId: LOCAL_EXECUTION_HOST_ID }
++          : tab
++      )
++    ])
++  )
++  return { ...session, unifiedTabs }
+ }
+ 
+ export function transferableSleepingAgentSession(
+diff --git a/src/main/persistence/migrating-orcad-catalog/source/sessions/orcad-source-workspace-session.ts b/src/main/persistence/migrating-orcad-catalog/source/sessions/orcad-source-workspace-session.ts
+index ed20cea12ddf404e44afd5dacc5f593f43b532a7..62d0adb3a749794f251ba8dedab77d385480760f 100644
+--- a/src/main/persistence/migrating-orcad-catalog/source/sessions/orcad-source-workspace-session.ts
++++ b/src/main/persistence/migrating-orcad-catalog/source/sessions/orcad-source-workspace-session.ts
+@@ -44,6 +44,7 @@ import { orcadMigrationSessionPartitions } from './orcad-source-session-partitio
+ import { collectDuplicateOrcadMigrationSessionIdentities } from './orcad-source-duplicate-session-identities'
+ import {
+   hasDuplicateOrcadMigrationScrollbackDescriptors,
++  type OrcadMigrationScrollbackReading,
+   projectOrcadMigrationSessionScrollback
+ } from '../scrollback/orcad-source-scrollback-state'
+ 
+@@ -65,18 +66,11 @@ export function collectOrcadMigrationSourceWorkspaceSession(
+   catalog: OrcadMigrationCatalogPayload,
+   storage?: TerminalScrollbackSnapshotStorage,
+   leaveBehind = false,
+-  daemonHistoryLeaf?: (tabId: string, leafId: string) => boolean
++  scrollback?: OrcadMigrationScrollbackReading
+ ): OrcadMigrationSourceWorkspaceSessionInspection {
+   let collected: OrcadMigrationSourceWorkspaceSessionInspection
+   try {
+-    collected = collectWorkspaceSession(
+-      state,
+-      source,
+-      catalog,
+-      storage,
+-      leaveBehind,
+-      daemonHistoryLeaf
+-    )
++    collected = collectWorkspaceSession(state, source, catalog, storage, leaveBehind, scrollback)
+   } catch (error) {
+     console.warn('[migration] Unreadable workspace session blocks the move:', error)
+     collected = {
+@@ -107,7 +101,7 @@ function collectWorkspaceSession(
+   catalog: OrcadMigrationCatalogPayload,
+   storage: TerminalScrollbackSnapshotStorage | undefined,
+   leaveBehind: boolean,
+-  daemonHistoryLeaf: ((tabId: string, leafId: string) => boolean) | undefined
++  scrollback: OrcadMigrationScrollbackReading | undefined
+ ): OrcadMigrationSourceWorkspaceSessionInspection {
+   const sourceScope = createOrcadMigrationExportScope({ source, catalog, repos: state.repos })
+   const fragments: SessionFragment[] = []
+@@ -206,7 +200,7 @@ function collectWorkspaceSession(
+         projectSessionToDestination(fragment, scope),
+         storage,
+         leaveBehind,
+-        daemonHistoryLeaf
++        scrollback
+       )
+       blockedItems.push(...projected.blockedItems)
+       leftBehindItems.push(...projected.leftBehindItems)
+diff --git a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-blocked-projects.ts b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-blocked-projects.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..db1a10a628407203726665ab9dc040c33abefe6c
+--- /dev/null
++++ b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-blocked-projects.ts
+@@ -0,0 +1,163 @@
++/**
++ * When a distro's projects can't all be exported, which ones to leave on this computer so the rest
++ * can move. Reads only: each check is one more export, made only after the full one failed.
++ */
++import type { Automation } from '../../../../shared/automations/automation-definition'
++import type { AutomationRun } from '../../../../shared/automations/history/automation-run'
++import { getAutomationRunRepoId } from '../../../../shared/automations/history/automation-run-identity'
++import { parseWorkspaceKey } from '../../../../shared/workspace/identity/workspace-scope'
++import { LOCAL_EXECUTION_HOST_ID } from '../../../../shared/execution-host/execution-host'
++import {
++  getExecutionHostIdFromWorktreeHostIdentity,
++  isWorktreeHostIdentity
++} from '../../../../shared/worktree/host-qualified-identity'
++import { getRepoIdFromWorktreeId } from '../../../../shared/worktree/id'
++import { unqualifyOrcadMigrationOwnerKey } from '../../migrating-orcad-catalog/source/catalog/orcad-source-scope'
++import { wslMoveRowKey, type WslMoveRowRef } from '../cutover-recovery/wsl-move-retained-source'
++import type { WslMoveScope, WslMoveScopeRefusal } from '../manifest-scope/wsl-move-scope'
++
++export type WslMoveCrossProjectRows = {
++  automations: readonly Pick<
++    Automation,
++    'id' | 'projectId' | 'workspaceId' | 'runContext' | 'sourceContext'
++  >[]
++  runs: readonly Pick<
++    AutomationRun,
++    'automationId' | 'workspaceId' | 'runContext' | 'sourceContext'
++  >[]
++  /** Workspace ids or keys. */
++  lineage: readonly { child: string; parent: string }[]
++}
++
++/** What one export check found; `reasons` are user-facing. */
++export type WslMoveExportCheck<T> = { exported: T } | { reasons: readonly string[] }
++
++type OwnerFields = Pick<Automation, 'workspaceId' | 'runContext' | 'sourceContext'>
++
++/** Undefined for another host's workspace: it can carry a moving project's id. */
++function rowKeyOfWorkspace(workspaceId: string): string | undefined {
++  if (
++    isWorktreeHostIdentity(workspaceId) &&
++    getExecutionHostIdFromWorktreeHostIdentity(workspaceId) !== LOCAL_EXECUTION_HOST_ID
++  ) {
++    return undefined
++  }
++  const id = unqualifyOrcadMigrationOwnerKey(workspaceId)
++  const parsed = parseWorkspaceKey(id)
++  return parsed?.type === 'folder'
++    ? wslMoveRowKey({ kind: 'folder', id: parsed.folderWorkspaceId })
++    : wslMoveRowKey({
++        kind: 'repo',
++        id: getRepoIdFromWorktreeId(parsed?.type === 'worktree' ? parsed.worktreeId : id)
++      })
++}
++
++/** The moving projects holding a parent or child of one of `ref`'s workspaces. */
++export function wslMoveLinkedProjects(
++  ref: WslMoveRowRef,
++  moving: readonly WslMoveRowRef[],
++  { lineage }: Pick<WslMoveCrossProjectRows, 'lineage'>
++): WslMoveRowRef[] {
++  const own = wslMoveRowKey(ref)
++  const linked = new Set(
++    lineage.flatMap(({ child, parent }) => {
++      const ends = [child, parent].flatMap((end) => rowKeyOfWorkspace(end) ?? [])
++      return ends.includes(own) ? ends : []
++    })
++  )
++  return moving.filter((other) => linked.has(wslMoveRowKey(other)))
++}
++
++function rowKeysOf({ workspaceId, runContext, sourceContext }: OwnerFields): string[] {
++  const keys = [runContext, sourceContext].flatMap((context) =>
++    context?.repoId && (context.hostId ?? LOCAL_EXECUTION_HOST_ID) === LOCAL_EXECUTION_HOST_ID
++      ? [wslMoveRowKey({ kind: 'repo', id: context.repoId })]
++      : []
++  )
++  const workspaceKey = workspaceId ? rowKeyOfWorkspace(workspaceId) : undefined
++  return workspaceKey ? [...keys, workspaceKey] : keys
++}
++
++/** The projects in groups that export only together: an automation and its runs move whole. */
++export function wslMoveProjectsMovingTogether(
++  refs: readonly WslMoveRowRef[],
++  { automations, runs }: WslMoveCrossProjectRows
++): WslMoveRowRef[][] {
++  const groupOf = new Map(refs.map((ref) => [wslMoveRowKey(ref), [ref]]))
++  const owners = new Map<string, Set<string>>()
++  const own = (automationId: string, keys: readonly string[]): void => {
++    const held = owners.get(automationId) ?? new Set<string>()
++    keys.forEach((key) => held.add(key))
++    owners.set(automationId, held)
++  }
++  for (const automation of automations) {
++    own(automation.id, [
++      wslMoveRowKey({ kind: 'repo', id: getAutomationRunRepoId(automation) }),
++      ...rowKeysOf(automation)
++    ])
++  }
++  for (const run of runs) {
++    own(run.automationId, rowKeysOf(run))
++  }
++  for (const keys of owners.values()) {
++    const groups = new Set([...keys].flatMap((key) => groupOf.get(key) ?? []).map(groupFor))
++    if (groups.size > 1) {
++      const joined = [...groups].flat()
++      joined.forEach((ref) => groupOf.set(wslMoveRowKey(ref), joined))
++    }
++  }
++  return [...new Set(groupOf.values())]
++
++  function groupFor(ref: WslMoveRowRef): WslMoveRowRef[] {
++    return groupOf.get(wslMoveRowKey(ref)) ?? [ref]
++  }
++}
++
++/**
++ * Halves the projects until each failure is one group's, so a few bad ones cost few checks. Of two
++ * that clash only with each other, the one listed first still moves.
++ */
++export async function leaveOutBlockedWslMoveProjects<T>(
++  groups: readonly WslMoveRowRef[][],
++  /** What the export of all of them said. */
++  failed: { reasons: readonly string[] },
++  check: (refs: readonly WslMoveRowRef[]) => Promise<WslMoveExportCheck<T>>
++): Promise<{ moving: WslMoveRowRef[]; exported: T | null; left: WslMoveScope['refused'] }> {
++  let moving: WslMoveRowRef[] = []
++  let exported: T | null = null
++  const left: WslMoveScope['refused'] = []
++  const add = async (
++    batch: readonly WslMoveRowRef[][],
++    known?: { reasons: readonly string[] }
++  ): Promise<void> => {
++    const refs = batch.flat()
++    const result = known ?? (await check([...moving, ...refs]))
++    if ('exported' in result) {
++      moving = [...moving, ...refs]
++      exported = result.exported
++      return
++    }
++    if (batch.length > 1) {
++      const half = Math.ceil(batch.length / 2)
++      await add(batch.slice(0, half))
++      await add(batch.slice(half))
++      return
++    }
++    const clashes = moving.length > 0 && 'exported' in (await check(refs))
++    const reason: WslMoveScopeRefusal = clashes
++      ? 'saved-state-clash'
++      : refs.length > 1
++        ? 'shared-automation-blocked'
++        : 'saved-state-blocked'
++    left.push(
++      ...refs.map(({ kind, id }) => ({
++        kind: kind === 'repo' ? ('repo' as const) : ('folder-workspace' as const),
++        id,
++        reason,
++        ...(result.reasons.length > 0 ? { details: [...result.reasons] } : {})
++      }))
++    )
++  }
++  await add(groups, failed)
++  return { moving, exported, left }
++}
+diff --git a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-exit-recheck.ts b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-exit-recheck.ts
+index 13936bcdb001ec27b71692f6324453d015e6f411..8e1dcc4cbae27778ae8fc62ed6ea0d0386cce478 100644
+--- a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-exit-recheck.ts
++++ b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-exit-recheck.ts
+@@ -2,7 +2,8 @@ import type { WslMoveCutover } from '../../../../shared/wsl-move/wsl-move-cutove
+ import type { WslMoveRefusal } from '../../../../shared/wsl-move/wsl-move-driver-types'
+ import { wslMoveChatBlockers } from '../quiescence/wsl-move-terminal-gate'
+ import type { WslMoveDriverDeps } from './wsl-move-driver-ports'
+-import { refusal, type WslMovePrepared } from './wsl-move-driver-plan'
++import type { WslMovePrepared } from './wsl-move-driver-plan'
++import { refusal } from './wsl-move-driver-plan-export'
+ 
+ /** A deliberate stop; `refusal` is what the user sees once the move is back at zero. */
+ export class WslMoveStop extends Error {
+diff --git a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-journal.ts b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-journal.ts
+index 74e8b1b1dd718df500868d80399562de0aad59c1..7103bb6a9529f7305033d3c7b0e9ec709aa350af 100644
+--- a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-journal.ts
++++ b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-journal.ts
+@@ -11,13 +11,13 @@ import { errorMessage } from '../../../../shared/errors/error-message'
+ import { journalWslMove } from '../manifest-scope/wsl-move-delta-plan'
+ import { hasUnsettledWslMoveDriveTabs } from '../manifest-scope/wsl-move-drive-workspaces'
+ import type { WslMoveDriverDeps } from './wsl-move-driver-ports'
++import type { WslMovePrepared } from './wsl-move-driver-plan'
+ import {
+   exportRequestOf,
+   isWslMoveScopeChanged,
+   manifestTooLargeRefusal,
+-  refusal,
+-  type WslMovePrepared
+-} from './wsl-move-driver-plan'
++  refusal
++} from './wsl-move-driver-plan-export'
+ import { resetWslMoveToZero } from '../cutover-recovery/wsl-move-reset'
+ import { wslMoveInFlightAutomationBlockers } from '../quiescence/wsl-move-in-flight-automations'
+ import {
+diff --git a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-pause.ts b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-pause.ts
+index a20448d06934b9e525e76c92af55d8e7c82617a5..03cd0a8bb671cbe2f43e613e424d88ff6c35d4e9 100644
+--- a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-pause.ts
++++ b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-pause.ts
+@@ -6,7 +6,7 @@
+ import type { WslMoveRefusal } from '../../../../shared/wsl-move/wsl-move-driver-types'
+ import { errorMessage } from '../../../../shared/errors/error-message'
+ import type { WslMoveDriverDeps, WslMoveTerminalScope } from './wsl-move-driver-ports'
+-import { refusal } from './wsl-move-driver-plan'
++import { refusal } from './wsl-move-driver-plan-export'
+ import type { WslMoveRestoreHintPane } from '../terminal-state/wsl-move-restore-hints'
+ import { assessWslMoveTerminals } from '../quiescence/wsl-move-terminal-gate'
+ import { withSleptSessionPanes } from '../terminal-state/wsl-move-slept-scrollback'
+diff --git a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-plan-export.test.ts b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-plan-export.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e16caa559f5fd5a1dd7d097f745c28d90fb06be
+--- /dev/null
++++ b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-plan-export.test.ts
+@@ -0,0 +1,452 @@
++import { mkdtempSync, rmSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
++import type { Automation } from '../../../../shared/automations/automation-definition'
++import type { AutomationRun } from '../../../../shared/automations/history/automation-run'
++import { getDefaultPersistedState } from '../../../../shared/orca-profiles/constants'
++import type { PersistedState } from '../../../../shared/orca-profiles/persisted-state-types'
++import type { WslMoveRequest } from '../../../../shared/wsl-move/wsl-move-driver-types'
++import { collectOrcadMigrationSourceDormantState } from '../../migrating-orcad-catalog/source/dormancy/orcad-source-dormant-state'
++import {
++  type TerminalScrollbackSnapshotStorage,
++  writeTerminalScrollbackSnapshotSync
++} from '../../../pty/scrollback/terminal-scrollback-snapshots'
++import type { WslMovePlan } from '../manifest-scope/wsl-move-delta-plan'
++import type { WslMoveDriveWorkspaces } from '../manifest-scope/wsl-move-drive-workspaces'
++import { exportWslMoveManifest } from '../manifest-scope/wsl-move-manifest-export'
++import type { WslMoveDriverDeps, WslMoveHost } from './wsl-move-driver-ports'
++import { exportPlannedWslMove, exportRequestOf } from './wsl-move-driver-plan-export'
++
++const LEAF = '11111111-1111-4111-8111-111111111111'
++const root = (id: string) => `\\\\wsl.localhost\\Ubuntu\\home\\dev\\${id}`
++
++/** The real exporter over saved state holding these projects. */
++function setup(
++  ids: string[],
++  folderIds: string[] = [],
++  storage?: TerminalScrollbackSnapshotStorage
++) {
++  const state: PersistedState = getDefaultPersistedState('/home/dev')
++  state.repos = ids.map((id) => ({
++    id,
++    path: root(id),
++    displayName: `${id} name`,
++    badgeColor: '#000',
++    addedAt: 0
++  }))
++  state.projectGroups = [
++    {
++      id: 'g1',
++      name: 'g1',
++      parentPath: null,
++      parentGroupId: null,
++      createdFrom: 'manual',
++      tabOrder: 0,
++      isCollapsed: false,
++      color: null,
++      createdAt: 0,
++      updatedAt: 0
++    }
++  ]
++  state.folderWorkspaces = folderIds.map((id) => ({
++    id,
++    projectGroupId: 'g1',
++    name: `${id} name`,
++    folderPath: root(id),
++    linkedTask: null,
++    comment: '',
++    isArchived: false,
++    isUnread: false,
++    isPinned: false,
++    sortOrder: 0,
++    lastActivityAt: 0,
++    createdAt: 0,
++    updatedAt: 0
++  }))
++  const exportManifest = vi.fn<WslMoveDriverDeps['exportManifest']>((request) =>
++    exportWslMoveManifest(
++      {
++        getRepos: () => state.repos,
++        getFolderWorkspaces: () => state.folderWorkspaces,
++        getProjectGroups: () => state.projectGroups,
++        inspectOrcadMigrationSourceDormantState: (source, catalog, environmentId, scrollback) =>
++          collectOrcadMigrationSourceDormantState(
++            state,
++            source,
++            catalog,
++            storage,
++            environmentId,
++            scrollback
++          )
++      },
++      request
++    )
++  )
++  const plan: WslMovePlan = {
++    distro: 'Ubuntu',
++    journalKey: 'wsl:ubuntu',
++    generation: 1,
++    repoIds: ids,
++    folderWorkspaceIds: folderIds,
++    changed: [],
++    removed: [],
++    heldByHost: [],
++    refused: []
++  }
++  const run = (
++    planned: Partial<WslMovePlan> = {},
++    request: Partial<WslMoveRequest> = {},
++    driveWorkspaces: WslMoveDriveWorkspaces = new Map()
++  ) =>
++    exportPlannedWslMove(
++      {
++        exportManifest,
++        crossProjectRows: () => ({
++          automations: state.automations,
++          runs: state.automationRuns,
++          lineage: [{ child: `c::${root('c')}`, parent: `b::${root('b')}` }]
++        }),
++        readCatalog: () => ({ ...state, savedTabs: state.workspaceSession })
++      },
++      {
++        plan: { ...plan, ...planned },
++        driveWorkspaces,
++        // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: the export reads only the host's id.
++        host: { environmentId: 'wsl:Ubuntu' } as WslMoveHost,
++        migrationId: 'm1',
++        startedAt: new Date(0),
++        request: { distro: 'Ubuntu', ...request }
++      }
++    )
++  return { state, exportManifest, run }
++}
++
++/** `transferable: false` is one the host could never schedule, which blocks its project. */
++function automation(id: string, repoId: string, transferable = true): Automation {
++  // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: a legacy saved automation.
++  return {
++    id,
++    name: id,
++    prompt: 'x',
++    precheck: null,
++    agentId: 'claude',
++    projectId: repoId,
++    executionTargetType: 'local',
++    executionTargetId: 'local',
++    schedulerOwner: transferable ? 'local_host_service' : 'ssh_bridge',
++    workspaceMode: 'existing',
++    workspaceId: `${repoId}::${root(repoId)}`,
++    baseBranch: null,
++    reuseSession: false,
++    timezone: 'UTC',
++    rrule: 'FREQ=DAILY',
++    dtstart: 0,
++    enabled: false,
++    nextRunAt: 0,
++    missedRunPolicy: 'run_once_within_grace',
++    missedRunGraceMinutes: 1,
++    createdAt: 0,
++    updatedAt: 0
++  } as unknown as Automation
++}
++
++function runIn(automationId: string, repoId: string): AutomationRun {
++  // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: a finished saved run.
++  return {
++    id: `${automationId}-run`,
++    automationId,
++    title: 'x',
++    scheduledFor: 0,
++    status: 'completed',
++    trigger: 'scheduled',
++    workspaceId: `${repoId}::${root(repoId)}`,
++    sessionKind: 'terminal',
++    chatSessionId: null,
++    terminalSessionId: null,
++    terminalPaneKey: null,
++    terminalPtyId: null,
++    outputSnapshot: null,
++    precheckResult: null,
++    usage: null,
++    error: null,
++    startedAt: 0,
++    dispatchedAt: 0,
++    createdAt: 0
++  } as AutomationRun
++}
++
++/** A saved tab without the fields every build writes. */
++function giveUnreadableTabs(state: PersistedState, id: string): void {
++  // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: broken on purpose.
++  const tabs = [{ id: 'tab-1' }] as PersistedState['workspaceSession']['tabsByWorktree'][string]
++  state.workspaceSession.tabsByWorktree[`${id}::${root(id)}`] = tabs
++}
++
++describe('a planned move whose saved state can not all be exported', () => {
++  beforeEach(() => void vi.spyOn(console, 'warn').mockImplementation(() => {}))
++  afterEach(() => vi.restoreAllMocks())
++
++  it('leaves out only the blocked projects, named with why, and signs exactly the rest', async () => {
++    const { state, run } = setup(['a', 'b', 'c', 'd'], ['notes', 'loose'])
++    state.folderWorkspaces[1].name = ''
++    state.automations = [automation('nightly', 'b', false)]
++    giveUnreadableTabs(state, 'd')
++    const result = await run()
++    expect(result).toMatchObject({
++      plan: {
++        repoIds: ['a', 'c'],
++        folderWorkspaceIds: ['notes'],
++        refused: [
++          {
++            kind: 'repo',
++            id: 'b',
++            reason: 'saved-state-blocked',
++            details: [
++              "1 automations can't move with this project yet.",
++              "The host won't show which of its workspaces are nested with those in c name"
++            ]
++          },
++          { kind: 'repo', id: 'd', reason: 'saved-state-blocked' },
++          { kind: 'folder-workspace', id: 'loose', reason: 'saved-state-blocked' }
++        ]
++      },
++      exported: {
++        blockers: [],
++        manifest: {
++          payload: { repositories: [{ id: 'a' }, { id: 'c' }] },
++          source: { scopeRepoIds: ['a', 'c'], scopeFolderWorkspaceIds: ['notes'] }
++        }
++      }
++    })
++  })
++
++  it('journals no Windows-drive folder of a project it leaves out', async () => {
++    const { state, run } = setup(['a', 'b'])
++    state.automations = [automation('nightly', 'b', false)]
++    const drive = { letter: 'C', share: '\\\\wsl.localhost\\Ubuntu\\mnt\\c' }
++    const of = (id: string) => ({
++      driveFolders: [{ ...drive, folder: `C:\\trees\\${id}` }],
++      unmovedPaths: [`C:\\gone\\${id}`],
++      settledPaths: []
++    })
++    const result = await run(
++      {},
++      {},
++      new Map([
++        ['a', of('a')],
++        ['b', of('b')]
++      ])
++    )
++    expect(result).toMatchObject({
++      plan: {
++        repoIds: ['a'],
++        driveFolders: [{ ...drive, folder: 'C:\\trees\\a' }],
++        unmovedPaths: ['C:\\gone\\a']
++      }
++    })
++  })
++
++  it('still moves two projects an automation ran in, beside a blocked one', async () => {
++    const { state, run } = setup(['a', 'bad', 'b'])
++    state.automations = [automation('nightly', 'a'), automation('broken', 'bad', false)]
++    state.automationRuns = [runIn('nightly', 'b')]
++    expect(await run()).toMatchObject({ plan: { repoIds: ['a', 'b'], refused: [{ id: 'bad' }] } })
++  })
++
++  it('leaves both when one of the two is blocked', async () => {
++    const { state, run } = setup(['a', 'b', 'c'])
++    state.automations = [automation('nightly', 'a'), automation('broken', 'b', false)]
++    state.automationRuns = [runIn('nightly', 'b')]
++    expect(await run()).toMatchObject({
++      plan: {
++        repoIds: ['c'],
++        refused: [
++          { id: 'a', reason: 'shared-automation-blocked' },
++          { id: 'b', reason: 'shared-automation-blocked' }
++        ]
++      }
++    })
++  })
++
++  it("moves a project beside a blocked one that names another machine's copy of it", async () => {
++    const { state, run } = setup(['a', 'b'])
++    const broken = automation('broken', 'b', false)
++    broken.sourceContext = {
++      kind: 'task-source',
++      provider: 'github',
++      projectId: 'a',
++      hostId: 'ssh:box',
++      repoId: 'a'
++    }
++    state.automations = [broken]
++    state.automationRuns = [{ ...runIn('broken', 'b'), workspaceId: `ssh:box|a::${root('a')}` }]
++    expect(await run()).toMatchObject({
++      plan: { repoIds: ['a'], refused: [{ id: 'b', reason: 'saved-state-blocked' }] }
++    })
++  })
++
++  it('moves one of two projects that only clash with each other', async () => {
++    const { exportManifest, run } = setup(['a', 'b', 'c'])
++    const real = exportManifest.getMockImplementation()!
++    exportManifest.mockImplementation((request) => {
++      if (request.repoIds.includes('a') && request.repoIds.includes('c')) {
++        throw new Error('orcad_migration_path_rewrite_key_collision')
++      }
++      return real(request)
++    })
++    expect(await run()).toMatchObject({
++      plan: { repoIds: ['a', 'b'], refused: [{ id: 'c', reason: 'saved-state-clash' }] }
++    })
++  })
++
++  it('leaves a workspace nested under another machine with what to do about it', async () => {
++    const { state, run } = setup(['a', 'b'])
++    // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: the check reads only the child keys.
++    state.crossStoreLineageByChildKey = {
++      [`worktree:b::${root('b')}`]: {}
++    } as unknown as PersistedState['crossStoreLineageByChildKey']
++    expect(await run()).toMatchObject({
++      plan: {
++        repoIds: ['a'],
++        refused: [{ id: 'b', details: [expect.stringContaining('Remove its parent')] }]
++      }
++    })
++  })
++
++  it('blocks the first move as before when no project exports', async () => {
++    const { exportManifest, run } = setup(['a', 'b'])
++    exportManifest.mockImplementation(() => {
++      throw new Error('orcad_migration_dormant_ui_routing_invalid')
++    })
++    await expect(run()).rejects.toThrow('orcad_migration_dormant_ui_routing_invalid')
++  })
++
++  it('names what stays when only blocked projects are left after an earlier move', async () => {
++    const { state, run } = setup(['a'])
++    giveUnreadableTabs(state, 'a')
++    expect(await run({ supersedesMigrationId: 'm0' })).toMatchObject({
++      outcome: 'refused',
++      code: 'wsl_move_nothing_new',
++      refused: [{ kind: 'repo', id: 'a', reason: 'saved-state-blocked' }]
++    })
++  })
++
++  it('refuses a ticked project that is blocked by name, and moves none without it', async () => {
++    const { state, run } = setup(['a', 'b'])
++    state.automations = [automation('nightly', 'b', false)]
++    expect(await run({}, { repoIds: ['a', 'b'] })).toEqual({
++      outcome: 'refused',
++      code: 'wsl_move_export_incomplete',
++      reasons: ["b name: 1 automations can't move with this project yet."]
++    })
++  })
++
++  it('starts over when a project the preview showed moving is blocked at the start', async () => {
++    const { state, run } = setup(['a', 'b'])
++    giveUnreadableTabs(state, 'b')
++    const previewMoving = { repoIds: ['a', 'b'], folderWorkspaceIds: [] }
++    expect(await run({}, { previewMoving })).toEqual({
++      outcome: 'refused',
++      code: 'wsl_move_scope_changed'
++    })
++  })
++
++  it('reads saved history once for a check, and afresh for the export the move sends', async () => {
++    const snapshotRoot = mkdtempSync(join(tmpdir(), 'wsl-move-history-'))
++    onTestFinished(() => rmSync(snapshotRoot, { recursive: true }))
++    const { state, exportManifest, run } = setup(['a', 'b'], [], { snapshotRoot })
++    const save = (buffer: string): string => {
++      const ref = writeTerminalScrollbackSnapshotSync({
++        tabId: 'a-1',
++        leafId: LEAF,
++        buffer,
++        storage: { snapshotRoot }
++      })
++      return ref ?? expect.fail('the snapshot was not written')
++    }
++    const workspaceId = `a::${root('a')}`
++    state.workspaceSession.tabsByWorktree[workspaceId] = [
++      {
++        id: 'a-1',
++        ptyId: null,
++        worktreeId: workspaceId,
++        title: 'a',
++        customTitle: null,
++        color: null,
++        sortOrder: 0,
++        createdAt: 0
++      }
++    ]
++    state.workspaceSession.terminalLayoutsByTabId['a-1'] = {
++      root: { type: 'leaf', leafId: LEAF },
++      activeLeafId: LEAF,
++      expandedLeafId: null,
++      scrollbackRefsByLeafId: { [LEAF]: save('old') }
++    }
++    state.automations = [automation('nightly', 'b', false)]
++    const real = exportManifest.getMockImplementation()!
++    exportManifest.mockImplementationOnce((request) => {
++      const exported = real(request)
++      save('rewritten')
++      return exported
++    })
++    const checked = await run()
++    if ('outcome' in checked) {
++      return expect.fail(checked.code)
++    }
++    // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: the export reads only the host's id.
++    const host = { environmentId: 'wsl:Ubuntu' } as WslMoveHost
++    const sent = exportManifest(exportRequestOf({ plan: checked.plan, host }, 'm1', new Date(0)))
++    const historyBytes = ({ manifest }: typeof sent) =>
++      manifest.payload.dormantState?.terminalScrollbackSnapshots?.map((entry) => entry.byteLength)
++    expect(historyBytes(checked.exported)).toEqual([3])
++    expect(historyBytes(sent)).toEqual([9])
++  })
++
++  it('refuses the whole move over its terminal history limit', async () => {
++    const { state, run } = setup(['a', 'b'])
++    for (const id of ['a', 'b']) {
++      const workspaceId = `${id}::${root(id)}`
++      const tabIds = Array.from({ length: 300 }, (_, index) => `${id}-${index}`)
++      state.workspaceSession.tabsByWorktree[workspaceId] = tabIds.map((tabId) => ({
++        id: tabId,
++        ptyId: null,
++        worktreeId: workspaceId,
++        title: tabId,
++        customTitle: null,
++        color: null,
++        sortOrder: 0,
++        createdAt: 0
++      }))
++      for (const tabId of tabIds) {
++        state.workspaceSession.terminalLayoutsByTabId[tabId] = {
++          root: { type: 'leaf', leafId: LEAF },
++          activeLeafId: LEAF,
++          expandedLeafId: null,
++          buffersByLeafId: { [LEAF]: 'x' }
++        }
++      }
++    }
++    expect(await run()).toEqual({
++      outcome: 'refused',
++      code: 'wsl_move_export_incomplete',
++      reasons: ['more saved terminal history than one move carries: close some terminal tabs']
++    })
++  })
++
++  it('refuses the whole move when two projects that fit alone are too large together', async () => {
++    const { state, exportManifest, run } = setup(['a', 'b'])
++    state.automations = ['a', 'b'].map((id) => ({
++      ...automation(`auto-${id}`, id),
++      prompt: 'x'.repeat(400 * 1024)
++    }))
++    expect(await run()).toMatchObject({ outcome: 'refused', code: 'wsl_move_manifest_too_large' })
++    expect(exportManifest).toHaveBeenCalledTimes(1)
++  })
++
++  it('never splits a move of too many projects', async () => {
++    const { run } = setup(Array.from({ length: 1025 }, (_, index) => `r${index}`))
++    await expect(run()).rejects.toThrow('orcad_migration_manifest_source_too_many')
++  })
++})
+diff --git a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-plan-export.ts b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-plan-export.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..54d844f22632f1d5a4e168b0de1e2c015a214e95
+--- /dev/null
++++ b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-plan-export.ts
+@@ -0,0 +1,280 @@
++/** Exports a planned move, leaving out only the projects whose saved state can't be. */
++import type {
++  WslMoveRefusal,
++  WslMoveRequest
++} from '../../../../shared/wsl-move/wsl-move-driver-types'
++import { CrossStoreLinkedWorkspaceMoveError } from '../../../../shared/worktree/lineage/cross-store-lineage-move-refusal'
++import {
++  ORCAD_MIGRATION_SCROLLBACK_OVER_LIMIT,
++  type OrcadMigrationScrollbackDigests
++} from '../../migrating-orcad-catalog/source/scrollback/orcad-source-scrollback-state'
++import type { WslMovePlan } from '../manifest-scope/wsl-move-delta-plan'
++import { assertWslMoveManifestFits } from '../manifest-scope/wsl-move-manifest-budget'
++import {
++  type WslMoveManifestExport,
++  type WslMoveManifestExportRequest,
++  WslMoveScopeChangedError
++} from '../manifest-scope/wsl-move-manifest-export'
++import { wslMoveRowKey, type WslMoveRowRef } from '../cutover-recovery/wsl-move-retained-source'
++import { isLocalWslMoveRow } from '../quiescence/wsl-move-scope-guard'
++import {
++  type WslMoveDriveWorkspaces,
++  wslMovePlannedDriveWorkspaces
++} from '../manifest-scope/wsl-move-drive-workspaces'
++import type { WslMoveScope } from '../manifest-scope/wsl-move-scope'
++import {
++  leaveOutBlockedWslMoveProjects,
++  wslMoveLinkedProjects,
++  wslMoveProjectsMovingTogether,
++  type WslMoveExportCheck
++} from './wsl-move-driver-blocked-projects'
++import type { WslMoveDriverDeps, WslMoveHost } from './wsl-move-driver-ports'
++
++export const WSL_MOVE_MANIFEST_TOO_LARGE_PREFIX = 'wsl_move_manifest_too_large:'
++// Thrown by manifest parsing past the absolute cap, before the journal's own budget can explain.
++const MANIFEST_OVER_CAP = 'orcad_migration_manifest_too_large'
++const MANIFEST_OVER_CAP_MESSAGE =
++  'The saved state of these projects is too large to move in one step. Move fewer projects at a time, or close unused tabs and clear old terminal history first.'
++
++export function refusal(
++  code: WslMoveRefusal['code'],
++  extra: Omit<WslMoveRefusal, 'outcome' | 'code'> = {}
++): WslMoveRefusal {
++  return { outcome: 'refused', code, ...extra }
++}
++
++/** The exporter's "a planned row is gone": the plan is stale, so the user plans again. */
++export function isWslMoveScopeChanged(error: unknown): boolean {
++  return error instanceof WslMoveScopeChangedError
++}
++
++/** The too-large refusal carries its user-facing message after the code. */
++export function manifestTooLargeRefusal(error: unknown): WslMoveRefusal | null {
++  const message = error instanceof Error ? error.message : ''
++  if (message === MANIFEST_OVER_CAP) {
++    return refusal('wsl_move_manifest_too_large', { message: MANIFEST_OVER_CAP_MESSAGE })
++  }
++  return message.startsWith(WSL_MOVE_MANIFEST_TOO_LARGE_PREFIX)
++    ? refusal('wsl_move_manifest_too_large', {
++        message: message.slice(WSL_MOVE_MANIFEST_TOO_LARGE_PREFIX.length)
++      })
++    : null
++}
++
++/** Fixed id and clock, so a re-export of unchanged state signs the same digest. */
++export function exportRequestOf(
++  prepared: { plan: WslMovePlan; host: WslMoveHost },
++  migrationId: string,
++  startedAt: Date,
++  daemonHistoryLeaf?: (tabId: string, leafId: string) => boolean
++): WslMoveManifestExportRequest {
++  const { plan, host } = prepared
++  return {
++    ...(daemonHistoryLeaf ? { daemonHistoryLeaf } : {}),
++    migrationId,
++    now: () => startedAt,
++    distro: plan.distro,
++    ...(host.distroGuid ? { distroGuid: host.distroGuid } : {}),
++    destinationEnvironmentId: host.environmentId,
++    generation: plan.generation,
++    repoIds: plan.repoIds,
++    folderWorkspaceIds: plan.folderWorkspaceIds,
++    ...(plan.mappedDrives?.length ? { mappedDrives: plan.mappedDrives } : {}),
++    ...(plan.driveFolders?.length ? { driveFolders: plan.driveFolders } : {}),
++    ...(plan.unmovedPaths?.length ? { unmovedPaths: plan.unmovedPaths } : {})
++  }
++}
++
++/** A blocker of the whole move's size: leaving some projects out would only hide it. */
++class WholeWslMoveBlockedError extends Error {
++  constructor(readonly reasons: string[]) {
++    super(ORCAD_MIGRATION_SCROLLBACK_OVER_LIMIT)
++  }
++}
++
++type FailedCheck = { reasons: readonly string[]; error?: unknown }
++
++/** Size limits belong to the whole move, and a stale plan is planned again: neither is one project's. */
++function isWholeMoveFailure(error: unknown): boolean {
++  return (
++    isWslMoveScopeChanged(error) ||
++    error instanceof WholeWslMoveBlockedError ||
++    (error instanceof Error && /_too_(large|many)\b/.test(error.message))
++  )
++}
++
++const nextTurn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
++
++export async function exportPlannedWslMove(
++  deps: Pick<WslMoveDriverDeps, 'exportManifest' | 'crossProjectRows' | 'readCatalog'>,
++  args: {
++    plan: WslMovePlan
++    driveWorkspaces: WslMoveDriveWorkspaces
++    host: WslMoveHost
++    migrationId: string
++    startedAt: Date
++    request: WslMoveRequest
++  }
++): Promise<{ plan: WslMovePlan; exported: WslMoveManifestExport } | WslMoveRefusal> {
++  const { host, migrationId, startedAt, request } = args
++  const scrollbackDigests: OrcadMigrationScrollbackDigests = new Map()
++  const check = (plan: WslMovePlan): WslMoveExportCheck<WslMoveManifestExport> & FailedCheck => {
++    try {
++      const exported = deps.exportManifest({
++        ...exportRequestOf({ plan, host }, migrationId, startedAt),
++        scrollbackDigests
++      })
++      if (exported.blockers.includes(ORCAD_MIGRATION_SCROLLBACK_OVER_LIMIT)) {
++        throw new WholeWslMoveBlockedError([...exported.blockers])
++      }
++      return exported.blockers.length > 0
++        ? { reasons: exported.blockers }
++        : { exported, reasons: [] }
++    } catch (error) {
++      if (isWholeMoveFailure(error)) {
++        throw error
++      }
++      return {
++        reasons: error instanceof CrossStoreLinkedWorkspaceMoveError ? [error.message] : [],
++        error
++      }
++    }
++  }
++  try {
++    const whole = check(args.plan)
++    if ('exported' in whole) {
++      assertWslMoveManifestFits(whole.exported.manifest)
++      return { plan: args.plan, exported: whole.exported }
++    }
++    const picked = Boolean(request.repoIds || request.folderWorkspaceIds)
++    const { plan, exported, left } = await withoutBlockedProjects(deps, args, whole, check)
++    if (!exported) {
++      // Earlier projects moved, so what is left stays for its own reasons, each named.
++      if (plan.supersedesMigrationId && !picked) {
++        return refusal('wsl_move_nothing_new', { refused: plan.refused })
++      }
++      if (whole.error !== undefined && !picked) {
++        throw whole.error
++      }
++    }
++    // Projects the user ticked are never quietly dropped: named, so they can be unticked.
++    if (!exported || (picked && left.length > 0)) {
++      return refusal('wsl_move_export_incomplete', { reasons: namedReasons(deps, left) })
++    }
++    const { previewMoving } = request
++    const shownMoving = left.some(({ kind, id }) =>
++      (kind === 'repo' ? previewMoving?.repoIds : previewMoving?.folderWorkspaceIds)?.includes(id)
++    )
++    if (shownMoving) {
++      // Blocked since the preview: the user is shown it staying before anything moves.
++      return refusal('wsl_move_scope_changed')
++    }
++    assertWslMoveManifestFits(exported.manifest)
++    return { plan, exported }
++  } catch (error) {
++    if (error instanceof WholeWslMoveBlockedError) {
++      return refusal('wsl_move_export_incomplete', { reasons: error.reasons })
++    }
++    const tooLarge = manifestTooLargeRefusal(error)
++    if (tooLarge) {
++      return tooLarge
++    }
++    if (isWslMoveScopeChanged(error)) {
++      return refusal('wsl_move_scope_changed')
++    }
++    throw error
++  }
++}
++
++function projectNames(
++  deps: Pick<WslMoveDriverDeps, 'readCatalog'>
++): (ref: WslMoveRowRef) => string {
++  const { repos, folderWorkspaces } = deps.readCatalog()
++  // Local rows only: the host's own row carries the same id.
++  const names = new Map([
++    ...repos
++      .filter(isLocalWslMoveRow)
++      .map((row) => [wslMoveRowKey({ kind: 'repo', id: row.id }), row.displayName] as const),
++    ...folderWorkspaces
++      .filter(isLocalWslMoveRow)
++      .map((row) => [wslMoveRowKey({ kind: 'folder', id: row.id }), row.name] as const)
++  ])
++  return (ref) => names.get(wslMoveRowKey(ref)) ?? ref.id
++}
++
++function namedReasons(
++  deps: Pick<WslMoveDriverDeps, 'readCatalog'>,
++  left: WslMoveScope['refused']
++): string[] {
++  const nameOf = projectNames(deps)
++  return left.flatMap(({ kind, id, reason, details }) => {
++    const why =
++      reason === 'saved-state-clash'
++        ? ['its saved data clashes with another project in this move']
++        : (details ?? ["Orca can't move some of its saved data yet"])
++    return why.map(
++      (detail) => `${nameOf({ kind: kind === 'repo' ? 'repo' : 'folder', id })}: ${detail}`
++    )
++  })
++}
++
++async function withoutBlockedProjects(
++  deps: Pick<WslMoveDriverDeps, 'crossProjectRows' | 'readCatalog'>,
++  { plan, driveWorkspaces }: { plan: WslMovePlan; driveWorkspaces: WslMoveDriveWorkspaces },
++  whole: FailedCheck,
++  check: (plan: WslMovePlan) => WslMoveExportCheck<WslMoveManifestExport> & FailedCheck
++): Promise<{
++  plan: WslMovePlan
++  exported: WslMoveManifestExport | null
++  left: WslMoveScope['refused']
++}> {
++  const rows = deps.crossProjectRows()
++  const groups = wslMoveProjectsMovingTogether(
++    [
++      ...plan.repoIds.map((id) => ({ kind: 'repo' as const, id })),
++      ...plan.folderWorkspaceIds.map((id) => ({ kind: 'folder' as const, id }))
++    ],
++    rows
++  )
++  const only = (refs: readonly { kind: 'repo' | 'folder'; id: string }[]): WslMovePlan => {
++    const ids = (kind: 'repo' | 'folder', planned: readonly string[]): string[] => {
++      const wanted = new Set(refs.flatMap((ref) => (ref.kind === kind ? [ref.id] : [])))
++      return planned.filter((id) => wanted.has(id))
++    }
++    const repoIds = ids('repo', plan.repoIds)
++    return {
++      ...plan,
++      repoIds,
++      folderWorkspaceIds: ids('folder', plan.folderWorkspaceIds),
++      ...wslMovePlannedDriveWorkspaces(driveWorkspaces, repoIds)
++    }
++  }
++  const { moving, exported, left } = await leaveOutBlockedWslMoveProjects(
++    groups,
++    whole,
++    async (refs) => {
++      // Each export holds the main thread, so windows get a turn between them.
++      await nextTurn()
++      return check(only(refs))
++    }
++  )
++  console.warn(
++    `[wsl-move] ${left.length} projects of ${plan.distro} stay, their saved state can't move:`,
++    whole.error ?? whole.reasons
++  )
++  const nameOf = projectNames(deps)
++  const named = left.map((project) => {
++    const ref = {
++      kind: project.kind === 'repo' ? ('repo' as const) : ('folder' as const),
++      id: project.id
++    }
++    const unlinked = wslMoveLinkedProjects(ref, moving, rows).map(
++      (other) =>
++        `The host won't show which of its workspaces are nested with those in ${nameOf(other)}`
++    )
++    return unlinked.length > 0
++      ? { ...project, details: [...(project.details ?? []), ...unlinked] }
++      : project
++  })
++  return { plan: { ...only(moving), refused: [...plan.refused, ...named] }, exported, left: named }
++}
+diff --git a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-plan.ts b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-plan.ts
+index 5f8e9cf3fdcd9fc636d25af4bdb4efe968fd2981..778c237b0d57b92492a9771cac78fa9c54ef97ef 100644
+--- a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-plan.ts
++++ b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-plan.ts
+@@ -31,13 +31,8 @@ import {
+   settledWslMoveDrivePaths
+ } from '../manifest-scope/wsl-move-drive-workspaces'
+ import type { WslMoveDriverDeps, WslMoveHost, WslMoveTerminalScope } from './wsl-move-driver-ports'
+-
+-import { assertWslMoveManifestFits } from '../manifest-scope/wsl-move-manifest-budget'
+-import {
+-  type WslMoveManifestExport,
+-  type WslMoveManifestExportRequest,
+-  WslMoveScopeChangedError
+-} from '../manifest-scope/wsl-move-manifest-export'
++import type { WslMoveManifestExport } from '../manifest-scope/wsl-move-manifest-export'
++import { exportPlannedWslMove, refusal } from './wsl-move-driver-plan-export'
+ import { wslMoveHostReadiness } from '../quiescence/wsl-move-preflight'
+ import { resetForUnregisteredDistro } from './wsl-move-driver-unregistered-reset'
+ import { settleWslMoveOwedHostAborts } from '../cutover-recovery/wsl-move-owed-host-aborts'
+@@ -45,12 +40,6 @@ import { resetWslMoveToZero } from '../cutover-recovery/wsl-move-reset'
+ import type { WslMoveGateBlocker } from '../quiescence/wsl-move-terminal-gate'
+ import { assessWslMoveScopeTerminals } from '../quiescence/wsl-move-scope-gate'
+ 
+-export const WSL_MOVE_MANIFEST_TOO_LARGE_PREFIX = 'wsl_move_manifest_too_large:'
+-// Thrown by manifest parsing past the absolute cap, before the journal's own budget can explain.
+-const MANIFEST_OVER_CAP = 'orcad_migration_manifest_too_large'
+-const MANIFEST_OVER_CAP_MESSAGE =
+-  'The saved state of these projects is too large to move in one step. Move fewer projects at a time, or close unused tabs and clear old terminal history first.'
+-
+ export type WslMovePrepared = {
+   host: WslMoveHost
+   plan: WslMovePlan
+@@ -63,31 +52,6 @@ export type WslMovePrepared = {
+   droppedForDrives?: WslMoveDroppedProject[]
+ }
+ 
+-export function refusal(
+-  code: WslMoveRefusal['code'],
+-  extra: Omit<WslMoveRefusal, 'outcome' | 'code'> = {}
+-): WslMoveRefusal {
+-  return { outcome: 'refused', code, ...extra }
+-}
+-
+-/** The exporter's "a planned row is gone": the plan is stale, so the user plans again. */
+-export function isWslMoveScopeChanged(error: unknown): boolean {
+-  return error instanceof WslMoveScopeChangedError
+-}
+-
+-/** The too-large refusal carries its user-facing message after the code. */
+-export function manifestTooLargeRefusal(error: unknown): WslMoveRefusal | null {
+-  const message = error instanceof Error ? error.message : ''
+-  if (message === MANIFEST_OVER_CAP) {
+-    return refusal('wsl_move_manifest_too_large', { message: MANIFEST_OVER_CAP_MESSAGE })
+-  }
+-  return message.startsWith(WSL_MOVE_MANIFEST_TOO_LARGE_PREFIX)
+-    ? refusal('wsl_move_manifest_too_large', {
+-        message: message.slice(WSL_MOVE_MANIFEST_TOO_LARGE_PREFIX.length)
+-      })
+-    : null
+-}
+-
+ /**
+  * A move a crash or a lost host left short of commit (e.g. `blobs-transferred` with no host to
+  * ask at startup) keeps its projects fenced. With the host connected now, #29825's reset decides
+@@ -192,30 +156,6 @@ export async function connectWslMoveHost(
+   return host
+ }
+ 
+-/** Fixed id and clock, so a re-export of unchanged state signs the same digest. */
+-export function exportRequestOf(
+-  prepared: Pick<WslMovePrepared, 'plan' | 'host'>,
+-  migrationId: string,
+-  startedAt: Date,
+-  daemonHistoryLeaf?: (tabId: string, leafId: string) => boolean
+-): WslMoveManifestExportRequest {
+-  const { plan, host } = prepared
+-  return {
+-    ...(daemonHistoryLeaf ? { daemonHistoryLeaf } : {}),
+-    migrationId,
+-    now: () => startedAt,
+-    distro: plan.distro,
+-    ...(host.distroGuid ? { distroGuid: host.distroGuid } : {}),
+-    destinationEnvironmentId: host.environmentId,
+-    generation: plan.generation,
+-    repoIds: plan.repoIds,
+-    folderWorkspaceIds: plan.folderWorkspaceIds,
+-    ...(plan.mappedDrives?.length ? { mappedDrives: plan.mappedDrives } : {}),
+-    ...(plan.driveFolders?.length ? { driveFolders: plan.driveFolders } : {}),
+-    ...(plan.unmovedPaths?.length ? { unmovedPaths: plan.unmovedPaths } : {})
+-  }
+-}
+-
+ export async function prepareWslMove(
+   deps: WslMoveDriverDeps,
+   request: WslMoveRequest,
+@@ -271,31 +211,26 @@ export async function prepareWslMove(
+       changed || refusal(planned.code, planned.refused?.length ? { refused: planned.refused } : {})
+     )
+   }
+-  let { plan } = planned
+   // A delta goes to the host its chain already moved into; another host would split the projects.
+-  if (plan.destinationEnvironmentId && plan.destinationEnvironmentId !== host.environmentId) {
++  const { destinationEnvironmentId } = planned.plan
++  if (destinationEnvironmentId && destinationEnvironmentId !== host.environmentId) {
+     return refusal('wsl_move_host_unavailable', { detail: 'destination_changed' })
+   }
+-  let exported: WslMoveManifestExport
+-  try {
+-    exported = deps.exportManifest(exportRequestOf({ plan, host }, migrationId, startedAt))
+-    if (exported.blockers.length > 0) {
+-      return refusal('wsl_move_export_incomplete', { reasons: [...exported.blockers] })
+-    }
+-    assertWslMoveManifestFits(exported.manifest)
+-    plan = {
+-      ...plan,
+-      mappedDrives: journaledWslMoveDrives(drives.mappedDrives, exported.mappedDriveLetters)
+-    }
+-  } catch (error) {
+-    const tooLarge = manifestTooLargeRefusal(error)
+-    if (tooLarge) {
+-      return tooLarge
+-    }
+-    if (isWslMoveScopeChanged(error)) {
+-      return refusal('wsl_move_scope_changed')
+-    }
+-    throw error
++  const ready = await exportPlannedWslMove(deps, {
++    plan: planned.plan,
++    driveWorkspaces,
++    host,
++    migrationId,
++    startedAt,
++    request
++  })
++  if ('outcome' in ready) {
++    return ready
++  }
++  const { exported } = ready
++  const plan = {
++    ...ready.plan,
++    mappedDrives: journaledWslMoveDrives(drives.mappedDrives, exported.mappedDriveLetters)
+   }
+   const changedDrives =
+     expectedMappedDrives &&
+diff --git a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-ports.ts b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-ports.ts
+index 1bec7e95c2ee26789004bb696d6cc2adb4cb928f..0b651a35da0c935a8aaac302526d6b7d072100bb 100644
+--- a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-ports.ts
++++ b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-ports.ts
+@@ -2,6 +2,7 @@
+  * What the WSL move driver needs from the rest of the app, as ports, so the whole run is testable
+  * with fakes and the production wiring stays in one place (wsl-move-driver-wiring).
+  */
++import type { WslMoveCrossProjectRows } from './wsl-move-driver-blocked-projects'
+ import type { WslMoveBrowserCookieFreshPartitionReason } from '../../../../shared/wsl-move/wsl-move-browser-cookie-copy'
+ import type { OrcadMigrationBlobDescriptor } from '../../../../shared/orcad-migration/orcad-migration-blob-transfer'
+ import type {
+@@ -97,6 +98,8 @@ export type WslMoveDriverDeps = {
+    */
+   isDistroRegistered: (distro: string, distroGuid?: string) => Promise<boolean | null>
+   exportManifest: WslMoveManifestExporter
++  /** The saved rows that can name more than one project. */
++  crossProjectRows: () => WslMoveCrossProjectRows
+   /** What drive letters map to; absent off Windows, where no drive is mapped. */
+   driveShares?: WslMoveDriveShares
+   /** Whether the host's Git can take a mapped-drive or share-path repo, read through the share. */
+diff --git a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-preview.ts b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-preview.ts
+index 613028ac6fe7388d61c2e1ac07fd25526d74483b..a1e0b95920d9b13f37b2a2d4f9e31d4bca8cf499 100644
+--- a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-preview.ts
++++ b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-preview.ts
+@@ -4,7 +4,8 @@ import type {
+   WslMoveRequest
+ } from '../../../../shared/wsl-move/wsl-move-driver-types'
+ import type { WslMoveDriverDeps } from './wsl-move-driver-ports'
+-import { prepareWslMove, refusal, type WslMoveInterruptedSettle } from './wsl-move-driver-plan'
++import { prepareWslMove, type WslMoveInterruptedSettle } from './wsl-move-driver-plan'
++import { refusal } from './wsl-move-driver-plan-export'
+ import {
+   claimWslMoveRun,
+   releaseWslMoveRun,
+diff --git a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-settle.ts b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-settle.ts
+index 0a293bcbf435b84e48c5cdb6c91016d78b3ad55a..6274a1819cb8f7c905fc9a5cf2f26355d323013b 100644
+--- a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-settle.ts
++++ b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-settle.ts
+@@ -12,7 +12,8 @@ import {
+   releaseWslMoveRun,
+   wslMoveClaimRefusal
+ } from '../orchestration/wsl-move-running-moves'
+-import { connectWslMoveHost, refusal, settleInterruptedWslMove } from './wsl-move-driver-plan'
++import { connectWslMoveHost, settleInterruptedWslMove } from './wsl-move-driver-plan'
++import { refusal } from './wsl-move-driver-plan-export'
+ import type { WslMoveDriverDeps } from './wsl-move-driver-ports'
+ 
+ const COMMITTED = WSL_MOVE_CUTOVER_PHASES.indexOf('destination-committed')
+diff --git a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-window-save.ts b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-window-save.ts
+index 6016e6238112639414f738dabdb7add8405f3c04..9f4de2c86f957ca8c0b1810f652175dc93535e03 100644
+--- a/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-window-save.ts
++++ b/src/main/persistence/moving-wsl-projects/execution/wsl-move-driver-window-save.ts
+@@ -5,7 +5,8 @@ import {
+   wslMoveWindowUnsavedFiles
+ } from '../quiescence/wsl-move-window-write-hold'
+ import { WslMoveStop } from './wsl-move-driver-exit-recheck'
+-import { refusal, type WslMovePrepared } from './wsl-move-driver-plan'
++import type { WslMovePrepared } from './wsl-move-driver-plan'
++import { refusal } from './wsl-move-driver-plan-export'
+ import type { WslMoveDriverDeps } from './wsl-move-driver-ports'
+ 
+ const NOT_KEPT = 'unsaved-text-not-kept'
+diff --git a/src/main/persistence/moving-wsl-projects/manifest-scope/wsl-move-manifest-export.ts b/src/main/persistence/moving-wsl-projects/manifest-scope/wsl-move-manifest-export.ts
+index 334179521c768747e86aca21054bdf00833b211c..0b616f5f153239dba46d78db38ad201c77edc7a6 100644
+--- a/src/main/persistence/moving-wsl-projects/manifest-scope/wsl-move-manifest-export.ts
++++ b/src/main/persistence/moving-wsl-projects/manifest-scope/wsl-move-manifest-export.ts
+@@ -33,6 +33,7 @@ import {
+   rewriteOrcadMigrationWorktreeId
+ } from '../../migrating-orcad-catalog/path-rewrite/orcad-migration-path-rewrite'
+ import type { Store } from '../../loading-store/store'
++import type { OrcadMigrationScrollbackDigests } from '../../migrating-orcad-catalog/source/scrollback/orcad-source-scrollback-state'
+ import { compareKeys } from '../../migrating-orcad-catalog/source/catalog/orcad-source-key-order'
+ import {
+   wslMoveSourcePathToLinux,
+@@ -65,6 +66,8 @@ export type WslMoveManifestExportRequest = {
+   folderWorkspaceIds: readonly string[]
+   /** Slept panes' daemon history: their only copy of the scrollback. */
+   daemonHistoryLeaf?: (tabId: string, leafId: string) => boolean
++  /** Only for the exports of one check, never one that is journaled or sent. */
++  scrollbackDigests?: OrcadMigrationScrollbackDigests
+   /** The plan's drives mapped into the distro; their paths export as the share's. */
+   mappedDrives?: readonly WslMappedDrive[]
+   /** The moving workspaces on a Windows drive. */
+@@ -169,7 +172,7 @@ export function exportWslMoveManifest(
+     source,
+     catalog,
+     request.destinationEnvironmentId,
+-    request.daemonHistoryLeaf
++    { daemonHistoryLeaf: request.daemonHistoryLeaf, digests: request.scrollbackDigests }
+   )
+   blockers.push(...inspection.blockedSessionItems, ...inspection.leftBehindItems)
+   const inFlight = inspection.inFlightAutomations
+diff --git a/src/main/persistence/moving-wsl-projects/manifest-scope/wsl-move-scope.ts b/src/main/persistence/moving-wsl-projects/manifest-scope/wsl-move-scope.ts
+index 6b9412a6a4b7926b8b46426c32cffa36fbcba498..090194361d2d54444adff95a39b44e7475a4b616 100644
+--- a/src/main/persistence/moving-wsl-projects/manifest-scope/wsl-move-scope.ts
++++ b/src/main/persistence/moving-wsl-projects/manifest-scope/wsl-move-scope.ts
+@@ -33,6 +33,12 @@ export type WslMoveScopeRefusal =
+   | 'host-path-conflict'
+   /** Another project of the same move names its folder first (a UNC path and a mapped drive). */
+   | 'move-path-duplicate'
++  /** Some of its saved state can't be exported (wsl-move-driver-blocked-projects). */
++  | 'saved-state-blocked'
++  /** As above, for it or a project one of its automations also runs in. */
++  | 'shared-automation-blocked'
++  /** Its saved state exports alone, but not beside a project that moves. */
++  | 'saved-state-clash'
+   /** Open tabs in a Windows-drive workspace that exists here but the distro can't reach. */
+   | 'outside-workspace-tabs'
+ 
+diff --git a/src/main/persistence/moving-wsl-projects/orchestration/wsl-move-orchestrator-notice-schema.ts b/src/main/persistence/moving-wsl-projects/orchestration/wsl-move-orchestrator-notice-schema.ts
+index c56eb1902474f72fe6448c9a779ad335874e941a..73aee79ad919a86441ec2b61d768d1a71e23eaa6 100644
+--- a/src/main/persistence/moving-wsl-projects/orchestration/wsl-move-orchestrator-notice-schema.ts
++++ b/src/main/persistence/moving-wsl-projects/orchestration/wsl-move-orchestrator-notice-schema.ts
+@@ -1,6 +1,9 @@
+ /** The sidecar's schema for a record's park reason and its notice, built inside lazy schemas. */
+ import { z } from 'zod'
+-import { WSL_MOVE_NOTICE_SKIPPED_MAX } from '../../../../shared/wsl-move/wsl-move-orchestrator-types'
++import {
++  WSL_MOVE_NOTICE_SKIPPED_MAX,
++  WSL_MOVE_NOTICE_SKIPPED_REASONS
++} from '../../../../shared/wsl-move/wsl-move-orchestrator-types'
+ 
+ /** Built inside the lazy schemas that use it. */
+ export const parkReason = () =>
+@@ -22,7 +25,8 @@ const skippedSchema = () =>
+     .array(
+       z.object({
+         id: z.string(),
+-        reason: z.enum(['host-path-conflict', 'move-path-duplicate'])
++        kind: z.literal('folder').optional(),
++        reason: z.enum(WSL_MOVE_NOTICE_SKIPPED_REASONS)
+       })
+     )
+     .max(WSL_MOVE_NOTICE_SKIPPED_MAX)
+diff --git a/src/main/persistence/moving-wsl-projects/orchestration/wsl-move-orchestrator-outcome.ts b/src/main/persistence/moving-wsl-projects/orchestration/wsl-move-orchestrator-outcome.ts
+index a409cc4e027e5878db3f37f27c0ae686f180e952..36b5cfaf25e12d64ca74422bf0481727f58a8cdc 100644
+--- a/src/main/persistence/moving-wsl-projects/orchestration/wsl-move-orchestrator-outcome.ts
++++ b/src/main/persistence/moving-wsl-projects/orchestration/wsl-move-orchestrator-outcome.ts
+@@ -8,6 +8,7 @@ import {
+ } from '../../../../shared/wsl-move/wsl-move-driver-types'
+ import {
+   WSL_MOVE_NOTICE_SKIPPED_MAX,
++  WSL_MOVE_NOTICE_SKIPPED_REASONS,
+   type WslMoveNoticeSkipped,
+   type WslMoveOrchestratorParkReason,
+   type WslMoveOrchestratorState
+@@ -37,7 +38,7 @@ export type WslMoveOutcome =
+   | ({ next: 'waiting'; migrationId: string } & WslMoveOutcomeSkipped)
+   | ({ next: 'done'; migrationId: string } & WslMoveOutcomeSkipped)
+ 
+-/** The repos a move left on this computer for a path conflict, as its notice keeps them. */
++/** The projects a move left on this computer, as its notice keeps them. */
+ type WslMoveOutcomeSkipped = { skipped?: WslMoveNoticeSkipped[]; skippedMore?: number }
+ 
+ function refusalOutcome(
+@@ -102,11 +103,10 @@ function pathConflictOutcome(detail: string): WslMoveOutcome | null {
+ }
+ 
+ function skippedOf(refused: readonly WslMoveRefusedProject[] | undefined): WslMoveOutcomeSkipped {
+-  const skipped = (refused ?? []).flatMap(({ kind, id, reason }): WslMoveNoticeSkipped[] =>
+-    kind === 'repo' && (reason === 'host-path-conflict' || reason === 'move-path-duplicate')
+-      ? [{ id, reason }]
+-      : []
+-  )
++  const skipped = (refused ?? []).flatMap(({ kind, id, reason }): WslMoveNoticeSkipped[] => {
++    const told = WSL_MOVE_NOTICE_SKIPPED_REASONS.find((known) => known === reason)
++    return told ? [{ id, ...(kind === 'repo' ? {} : { kind: 'folder' }), reason: told }] : []
++  })
+   if (skipped.length === 0) {
+     return {}
+   }
+diff --git a/src/main/persistence/moving-wsl-projects/orchestration/wsl-move-orchestrator-skipped-notice.test.ts b/src/main/persistence/moving-wsl-projects/orchestration/wsl-move-orchestrator-skipped-notice.test.ts
+index 934b52ee4dc27f50e6721986565c2745d43211ac..ca420f72c9d74dabfbc9e7a9169f080b74488d9d 100644
+--- a/src/main/persistence/moving-wsl-projects/orchestration/wsl-move-orchestrator-skipped-notice.test.ts
++++ b/src/main/persistence/moving-wsl-projects/orchestration/wsl-move-orchestrator-skipped-notice.test.ts
+@@ -77,6 +77,18 @@ describe('the notice of what an automatic move left on this computer', () => {
+     })
+   })
+ 
++  it('names a folder workspace it left for saved state it could not move', async () => {
++    startReturns(
++      movedLeaving([
++        { kind: 'folder-workspace', id: 'notes', reason: 'saved-state-blocked', details: ['x'] }
++      ])
++    )
++    await orchestrator.trigger('Ubuntu', 'connect')
++    expect(orchestrator.list()[0]?.notice).toMatchObject({
++      skipped: [{ id: 'notes', kind: 'folder', reason: 'saved-state-blocked' }]
++    })
++  })
++
+   it('keeps at most 20 and counts the rest', async () => {
+     const many = Array.from({ length: 23 }, (_, i) => ({
+       kind: 'repo' as const,
+@@ -377,6 +389,11 @@ describe('a skipped list in the sidecar', () => {
+   }
+   const roundTrip = (notice: unknown) => readBack(notice)?.notice
+ 
++  it('reads back a folder workspace left for its saved state', () => {
++    const skipped = [{ id: 'notes', kind: 'folder', reason: 'saved-state-blocked' }]
++    expect(roundTrip({ kind: 'left-behind', skipped })).toEqual({ kind: 'left-behind', skipped })
++  })
++
+   it('reads back which skipped list the user last saw', () => {
+     const toldSkipped = { ids: ['app', 'site'], more: 4 }
+     expect(readBack(undefined, { toldSkipped })?.toldSkipped).toEqual(toldSkipped)
+diff --git a/src/main/persistence/moving-wsl-projects/wsl-move-driver.ts b/src/main/persistence/moving-wsl-projects/wsl-move-driver.ts
+index 0d575dcbbdc49315a4e67397b96f393e4874bda5..41dedea1543c1f24f2ecff277f29761812570ef8 100644
+--- a/src/main/persistence/moving-wsl-projects/wsl-move-driver.ts
++++ b/src/main/persistence/moving-wsl-projects/wsl-move-driver.ts
+@@ -31,13 +31,12 @@ import {
+ } from './terminal-state/wsl-move-slept-scrollback'
+ import { reportWslMoveRunEnd, wslMoveFocusInScope } from './execution/wsl-move-driver-run-end'
+ import { wslMoveQuiesceRefusal } from './quiescence/wsl-move-pause-refusal'
++import { prepareWslMove, type WslMovePrepared } from './execution/wsl-move-driver-plan'
+ import {
+   exportRequestOf,
+   isWslMoveScopeChanged,
+-  prepareWslMove,
+-  refusal,
+-  type WslMovePrepared
+-} from './execution/wsl-move-driver-plan'
++  refusal
++} from './execution/wsl-move-driver-plan-export'
+ import {
+   advanceWslMove,
+   collectWslMoveBlobs,
+diff --git a/src/renderer/src/components/wsl-move/WslMoveNotMovingList.tsx b/src/renderer/src/components/wsl-move/WslMoveNotMovingList.tsx
+index 5dee4737561f50d4320b8b8f80c1a74f3fea0d39..f6011a1b64fe6c2693c29437353b21b9f724239a 100644
+--- a/src/renderer/src/components/wsl-move/WslMoveNotMovingList.tsx
++++ b/src/renderer/src/components/wsl-move/WslMoveNotMovingList.tsx
+@@ -6,6 +6,8 @@ import { runWslWorktreeRepairClick } from './wsl-worktree-repair-feedback'
+ export type WslMoveNotMovingLine = {
+   name: string
+   why: string
++  /** The saved state that can't move, one line each. */
++  details?: readonly string[]
+   /** Set only for a refusal "Repair" can fix (wslMoveRefusalRepairable). */
+   repairRepoId?: string
+ }
+@@ -44,6 +46,13 @@ export function WslMoveNotMovingList({
+             <span className="text-foreground">{entry.name}</span>
+             {' — '}
+             {entry.why}
++            {entry.details ? (
++              <ul className="list-disc space-y-0.5 pl-5 wrap-anywhere">
++                {entry.details.map((detail) => (
++                  <li key={detail}>{detail}</li>
++                ))}
++              </ul>
++            ) : null}
+             {entry.repairRepoId && onRepair && confirming !== entry.repairRepoId ? (
+               <Button
+                 type="button"
+diff --git a/src/renderer/src/components/wsl-move/WslMovePreviewBody.fixture.tsx b/src/renderer/src/components/wsl-move/WslMovePreviewBody.fixture.tsx
+index e559fff5f86ccae866b5ae6bfc93f2f9b61567ed..724a87830fa60c18a13fd0693a991103047c8fb2 100644
+--- a/src/renderer/src/components/wsl-move/WslMovePreviewBody.fixture.tsx
++++ b/src/renderer/src/components/wsl-move/WslMovePreviewBody.fixture.tsx
+@@ -1,12 +1,35 @@
+ import { getDefaultSettings } from '../../../../shared/orca-profiles/constants'
+ import { defineFixture } from '../../component-fixtures/component-fixture'
+-import { WslMovePreviewBody } from './WslMovePreviewBody'
++import type { WslMovePreview } from '../../../../shared/wsl-move/wsl-move-driver-types'
++import { WslMovePreviewBody, wslMoveNotMovingLines } from './WslMovePreviewBody'
+ 
+ const LONG_PATH =
+   'C:\\Users\\dev\\workspaces\\acme_platform\\services\\billing_reconciliation_worker\\src\\invoice_export_ledger.ts'
+ 
+ const DIALOG_CONTENT_WIDTH = 464
+ 
++const PREVIEW_LEAVING_TWO: WslMovePreview = {
++  outcome: 'ready',
++  distro: 'Ubuntu',
++  repoIds: ['billing'],
++  folderWorkspaceIds: [],
++  changed: [],
++  heldByHost: [],
++  refused: [
++    {
++      kind: 'repo',
++      id: 'storefront',
++      reason: 'saved-state-blocked',
++      details: [
++        "1 automations can't move with this project yet.",
++        "The host won't show which of its workspaces are nested with those in billing"
++      ]
++    },
++    { kind: 'folder-workspace', id: 'notes', reason: 'saved-state-blocked' }
++  ],
++  blockers: []
++}
++
+ export const longPathRefusal = defineFixture({
+   width: DIALOG_CONTENT_WIDTH,
+   store: { settings: { ...getDefaultSettings('/tmp'), uiLanguage: 'en' } },
+@@ -34,3 +57,25 @@ export const longPathRefusal = defineFixture({
+     />
+   )
+ })
++
++export const projectsLeftForSavedState = defineFixture({
++  width: DIALOG_CONTENT_WIDTH,
++  store: { settings: { ...getDefaultSettings('/tmp'), uiLanguage: 'en' } },
++  render: () => (
++    <WslMovePreviewBody
++      distro="Ubuntu"
++      rows={[{ kind: 'repo', id: 'billing', name: 'billing' }]}
++      selected={[{ kind: 'repo', id: 'billing' }]}
++      counts={{ projects: 1, workspaces: 2, terminals: 3, chats: 1 }}
++      preview={PREVIEW_LEAVING_TWO}
++      notMoving={wslMoveNotMovingLines(PREVIEW_LEAVING_TWO, (ref) => ref.id, 'Ubuntu')}
++      notMovingRefused
++      blockers={[]}
++      onToggle={() => undefined}
++      onSkip={() => undefined}
++      onRecheck={() => undefined}
++      onStart={() => undefined}
++      onClose={() => undefined}
++    />
++  )
++})
+diff --git a/src/renderer/src/components/wsl-move/WslMovePreviewBody.tsx b/src/renderer/src/components/wsl-move/WslMovePreviewBody.tsx
+index 0007165774f7f7b93094a105e7abd3ba622ebec8..55fb37bac91a1840f3585d0a04634d22d417fe35 100644
+--- a/src/renderer/src/components/wsl-move/WslMovePreviewBody.tsx
++++ b/src/renderer/src/components/wsl-move/WslMovePreviewBody.tsx
+@@ -177,6 +177,7 @@ export function wslMoveNotMovingLines(
+   const refused = preview.refused?.map((entry) => ({
+     name: nameOf({ kind: entry.kind === 'repo' ? 'repo' : 'folder', id: entry.id }),
+     why: wslMoveScopeRefusalReason(entry, t),
++    ...(entry.details ? { details: entry.details } : {}),
+     ...(entry.kind === 'repo' && wslMoveRefusalRepairable(entry.reason)
+       ? { repairRepoId: entry.id }
+       : {})
+diff --git a/src/renderer/src/components/wsl-move/wsl-move-auto-move-notice.test.ts b/src/renderer/src/components/wsl-move/wsl-move-auto-move-notice.test.ts
+index 431a61696c686d4e138c76313903e971f9b643ea..5f7ab077aee373ec93e136af6f2fc254418fb406 100644
+--- a/src/renderer/src/components/wsl-move/wsl-move-auto-move-notice.test.ts
++++ b/src/renderer/src/components/wsl-move/wsl-move-auto-move-notice.test.ts
+@@ -88,20 +88,34 @@ describe('the notice for what Orca moved on its own', () => {
+     )
+   })
+ 
++  it('counts projects past the stored list without giving them a reason', async () => {
++    const show = await load()
++    show([
++      record('Ubuntu', {
++        kind: 'moved',
++        migrationId: 'm1',
++        skipped: [{ id: 'a', reason: 'host-path-conflict' }],
++        skippedMore: 2
++      })
++    ])
++    expect(description()).toContain('1 project stayed on this computer because its folder')
++    expect(description()).toContain('2 more projects also stayed on this computer.')
++  })
++
+   it('counts past the names it shows, and before the lists load', async () => {
+     const show = await load()
+     const skipped = ['a', 'b', 'c', 'd'].map((id) => ({
+       id,
+       reason: 'host-path-conflict' as const
+     }))
+-    const notice = { kind: 'moved' as const, migrationId: 'm1', skipped, skippedMore: 2 }
++    const notice = { kind: 'moved' as const, migrationId: 'm1', skipped }
+     show([record('Ubuntu', notice)], (id) => id.toUpperCase())
+     expect(description()).toContain(
+-      '6 projects stayed on this computer because their folder is already a project on the WSL host: A, B, C and 3 more.'
++      '4 projects stayed on this computer because their folder is already a project on the WSL host: A, B, C and 1 more.'
+     )
+     show([record('Ubuntu', notice)])
+     expect(description()).toContain(
+-      '6 projects stayed on this computer because their folder is already a project on the WSL host. Remove'
++      '4 projects stayed on this computer because their folder is already a project on the WSL host. Remove'
+     )
+   })
+ 
+diff --git a/src/renderer/src/components/wsl-move/wsl-move-auto-move-notice.ts b/src/renderer/src/components/wsl-move/wsl-move-auto-move-notice.ts
+index c084b570bb367c2ce7b6e61323bdc6b06805a85d..cc13462c14b4a104e82ba3ac38fefb567aa34c26 100644
+--- a/src/renderer/src/components/wsl-move/wsl-move-auto-move-notice.ts
++++ b/src/renderer/src/components/wsl-move/wsl-move-auto-move-notice.ts
+@@ -8,6 +8,7 @@
+ import { toast } from 'sonner'
+ import { translate } from '@/i18n/i18n'
+ import type {
++  WslMoveNoticeSkipped,
+   WslMoveOrchestratorNotice,
+   WslMoveOrchestratorRecord
+ } from '../../../../shared/wsl-move/wsl-move-orchestrator-types'
+@@ -17,13 +18,13 @@ import { wslMoveOrchestratorLine } from './wsl-move-orchestrator-copy'
+ const NOTICE_ID = 'wsl-move-auto-notice:'
+ /** The notices this window shows, by toast id, so one main cleared is taken down too. */
+ const shown = new Set<string>()
+-/** Repos a shown notice lists that this window had no name for (its lists may load after it). */
+-const unnamed = new Set<string>()
++/** Projects a shown notice lists that this window had no name for (its lists may load after it). */
++const unnamed = new Map<string, WslMoveNoticeSkipped['kind']>()
+ 
+-/** Whether a repo a shown notice could not name has a name now: only then is it redrawn. */
+-export function wslAutoMoveNoticesGainNames(nameOf: WslAutoMoveNoticeRepoName): boolean {
+-  for (const id of unnamed) {
+-    if (nameOf(id) !== undefined) {
++/** Whether a project a shown notice could not name has a name now: only then is it redrawn. */
++export function wslAutoMoveNoticesGainNames(nameOf: WslAutoMoveNoticeProjectName): boolean {
++  for (const [id, kind] of unnamed) {
++    if (nameOf(id, kind) !== undefined) {
+       return true
+     }
+   }
+@@ -34,41 +35,120 @@ function seen(distro: string): void {
+   void window.api.wslMove.orchestratorUserAction({ distro, action: 'notice-seen' })
+ }
+ 
+-/** A repo's name in this window's lists; undefined until they load, or once it is gone. */
+-export type WslAutoMoveNoticeRepoName = (repoId: string) => string | undefined
++/** A project's name in this window's lists; undefined until they load, or once it is gone. */
++export type WslAutoMoveNoticeProjectName = (
++  id: string,
++  kind?: WslMoveNoticeSkipped['kind']
++) => string | undefined
+ 
+ const NAMES_SHOWN = 3
+ 
+-/**
+- * The repos the move left on this computer because their folder is already a project on the host
+- * (or became one with this move), and what the user can do: the move never takes them on its own.
+- */
++function isPathConflict({ reason }: WslMoveNoticeSkipped): boolean {
++  return reason === 'host-path-conflict' || reason === 'move-path-duplicate'
++}
++
++/** What the move left on this computer, and what the user can do about each kind of reason. */
+ function skippedText(
+   distro: string,
+   notice: Extract<WslMoveOrchestratorNotice, { kind: 'moved' | 'left-behind' }>,
+-  nameOf: WslAutoMoveNoticeRepoName
++  nameOf: WslAutoMoveNoticeProjectName
+ ): string | null {
+   const skipped = notice.skipped ?? []
+-  const count = skipped.length + (notice.skippedMore ?? 0)
+-  if (count === 0) {
++  const conflicts = skipped.filter(isPathConflict)
++  const blocked = skipped.filter((project) => !isPathConflict(project))
++  const parts = [
++    pathConflictText(distro, conflicts, nameOf),
++    savedStateText(distro, blocked, nameOf),
++    unlistedText(distro, notice.skippedMore ?? 0)
++  ].filter((part) => part !== null)
++  return parts.length > 0 ? parts.join(' ') : null
++}
++
++/** The listed projects' names, or null before this window can name any. */
++function namesText(
++  skipped: readonly WslMoveNoticeSkipped[],
++  count: number,
++  limit: number,
++  nameOf: WslAutoMoveNoticeProjectName
++): string | null {
++  const shown = skipped.flatMap(({ id, kind }) => nameOf(id, kind) ?? []).slice(0, limit)
++  const others = count - shown.length
++  if (shown.length === 0) {
+     return null
+   }
+-  const known = skipped.flatMap(({ id }) => nameOf(id) ?? [])
+-  const shown = known.slice(0, NAMES_SHOWN)
+-  const others = count - shown.length
+-  const names =
+-    shown.length === 0
+-      ? null
+-      : others > 0
+-        ? translate(
+-            'wslMove.orchestrator.autoMovedNoticeSkippedNamesMore',
+-            '{{names}} and {{others}} more',
+-            {
+-              names: shown.join(', '),
+-              others
+-            }
+-          )
+-        : shown.join(', ')
++  return others > 0
++    ? translate(
++        'wslMove.orchestrator.autoMovedNoticeSkippedNamesMore',
++        '{{names}} and {{others}} more',
++        { names: shown.join(', '), others }
++      )
++    : shown.join(', ')
++}
++
++/** Projects past the stored list: only their number was kept, not why each stayed. */
++function unlistedText(distro: string, count: number): string | null {
++  return count > 0
++    ? translate(
++        'wslMove.orchestrator.autoMovedNoticeUnlisted',
++        '{{count}} more projects also stayed on this computer. Move projects on the {{distro}} host in Settings says why.',
++        {
++          count,
++          distro,
++          defaultValue_one:
++            '{{count}} more project also stayed on this computer. Move projects on the {{distro}} host in Settings says why.'
++        }
++      )
++    : null
++}
++
++function savedStateText(
++  distro: string,
++  skipped: readonly WslMoveNoticeSkipped[],
++  nameOf: WslAutoMoveNoticeProjectName
++): string | null {
++  if (skipped.length === 0) {
++    return null
++  }
++  const count = skipped.length
++  const names = namesText(skipped, count, skipped.length, nameOf)
++  return names
++    ? translate(
++        'wslMove.orchestrator.autoMovedNoticeBlockedNamed',
++        '{{count}} projects stayed on this computer because Orca can’t move some of their saved data yet: {{names}}. Move projects on the {{distro}} host in Settings says why.',
++        {
++          count,
++          names,
++          distro,
++          defaultValue_one:
++            '{{count}} project stayed on this computer because Orca can’t move some of its saved data yet: {{names}}. Move projects on the {{distro}} host in Settings says why.'
++        }
++      )
++    : translate(
++        'wslMove.orchestrator.autoMovedNoticeBlocked',
++        '{{count}} projects stayed on this computer because Orca can’t move some of their saved data yet. Move projects on the {{distro}} host in Settings says why.',
++        {
++          count,
++          distro,
++          defaultValue_one:
++            '{{count}} project stayed on this computer because Orca can’t move some of its saved data yet. Move projects on the {{distro}} host in Settings says why.'
++        }
++      )
++}
++
++/**
++ * The projects whose folder is already a project on the host (or became one with this move): the
++ * move never takes them on its own.
++ */
++function pathConflictText(
++  distro: string,
++  skipped: readonly WslMoveNoticeSkipped[],
++  nameOf: WslAutoMoveNoticeProjectName
++): string | null {
++  if (skipped.length === 0) {
++    return null
++  }
++  const count = skipped.length
++  const names = namesText(skipped, count, NAMES_SHOWN, nameOf)
+   return names
+     ? translate(
+         'wslMove.orchestrator.autoMovedNoticeSkippedNamed',
+@@ -96,7 +176,7 @@ function skippedText(
+ function noticeText(
+   record: WslMoveOrchestratorRecord,
+   notice: WslMoveOrchestratorNotice,
+-  nameOf: WslAutoMoveNoticeRepoName
++  nameOf: WslAutoMoveNoticeProjectName
+ ) {
+   const { distro } = record
+   if (notice.kind === 'moved') {
+@@ -148,7 +228,7 @@ function noticeText(
+ /** Shows each record's notice once (by id), and takes down any main no longer holds. */
+ export function showWslAutoMoveNotices(
+   records: Iterable<WslMoveOrchestratorRecord>,
+-  nameOf: WslAutoMoveNoticeRepoName = () => undefined
++  nameOf: WslAutoMoveNoticeProjectName = () => undefined
+ ): void {
+   const current = new Set<string>()
+   unnamed.clear()
+@@ -158,9 +238,9 @@ export function showWslAutoMoveNotices(
+       continue
+     }
+     if (notice.kind !== 'needs-attention') {
+-      for (const { id } of notice.skipped ?? []) {
+-        if (nameOf(id) === undefined) {
+-          unnamed.add(id)
++      for (const { id, kind } of notice.skipped ?? []) {
++        if (nameOf(id, kind) === undefined) {
++          unnamed.set(id, kind)
+         }
+       }
+     }
+diff --git a/src/renderer/src/components/wsl-move/wsl-move-orchestrator-status.test.ts b/src/renderer/src/components/wsl-move/wsl-move-orchestrator-status.test.ts
+index fd982b4e8a1fd9aeb9776e2e06aacea79e78683c..55f828aea795fca08050cdc74f99728075b67683 100644
+--- a/src/renderer/src/components/wsl-move/wsl-move-orchestrator-status.test.ts
++++ b/src/renderer/src/components/wsl-move/wsl-move-orchestrator-status.test.ts
+@@ -4,7 +4,7 @@ import type { WslMoveOrchestratorRecord } from '../../../../shared/wsl-move/wsl-
+ 
+ const mocks = vi.hoisted(() => ({ toast: vi.fn(), success: vi.fn() }))
+ vi.mock('sonner', () => ({ toast: Object.assign(mocks.toast, { success: mocks.success }) }))
+-type RepoRow = { id: string; displayName: string }
++type RepoRow = { id: string; displayName: string; executionHostId?: string }
+ const catalogs = vi.hoisted(() => ({
+   repos: new Array<RepoRow>(),
+   fetchReposForAllHosts: vi.fn(async () => {}),
+@@ -246,11 +246,9 @@ describe('followWslMoveOrchestratorStatus', () => {
+       }
+     }
+     // Startup seeds the host's saved rows first, then the local list.
+-    change([{ id: 'host-row', displayName: 'host-row' }])
+-    change([
+-      { id: 'host-row', displayName: 'host-row' },
+-      { id: 'app', displayName: 'my-app' }
+-    ])
++    const hostRow = { id: 'app', displayName: 'host-row', executionHostId: 'runtime:wsl' }
++    change([hostRow])
++    change([hostRow, { id: 'app', displayName: 'my-app' }])
+     expect(mocks.toast.mock.calls.at(-1)?.[1].description).toContain('on the WSL host: my-app.')
+     stop()
+     expect(appListeners.size).toBe(0)
+diff --git a/src/renderer/src/components/wsl-move/wsl-move-orchestrator-status.ts b/src/renderer/src/components/wsl-move/wsl-move-orchestrator-status.ts
+index 97dfab073ae4e9f3f1fa119378a86f96645750c8..d98970b3779ea6e3ca10bd97cd12cea5b06cdcb4 100644
+--- a/src/renderer/src/components/wsl-move/wsl-move-orchestrator-status.ts
++++ b/src/renderer/src/components/wsl-move/wsl-move-orchestrator-status.ts
+@@ -9,13 +9,28 @@ import { translate } from '@/i18n/i18n'
+ import type { WslMoveOrchestratorRecord } from '../../../../shared/wsl-move/wsl-move-orchestrator-types'
+ import { wslMoveOrchestratorParkedToast } from './wsl-move-orchestrator-copy'
+ import { refreshWslMoveHostCatalogs } from './wsl-move-host-catalog-refresh'
+-import { showWslAutoMoveNotices, wslAutoMoveNoticesGainNames } from './wsl-move-auto-move-notice'
++import {
++  showWslAutoMoveNotices,
++  wslAutoMoveNoticesGainNames,
++  type WslAutoMoveNoticeProjectName
++} from './wsl-move-auto-move-notice'
+ import { wslMoveVisibleNotice } from '../../../../shared/wsl-move/wsl-move-orchestrator-notice'
+ import { useAppStore } from '@/store'
++import { selectFolderWorkspaces } from '@/store/workspaces/catalog/workspace-record-fields'
++import { selectFolderWorkspaceOnHost } from '@/store/folder-workspaces/folder-workspace-record-index'
++import {
++  getRepoExecutionHostId,
++  LOCAL_EXECUTION_HOST_ID
++} from '../../../../shared/execution-host/execution-host'
+ 
+-/** A skipped repo's name for the auto-move notice, from the lists this window holds. */
+-function repoName(repoId: string): string | undefined {
+-  return useAppStore.getState().repos.find((repo) => repo.id === repoId)?.displayName
++/** A skipped project's name, from this computer's row: another host's can carry the same id. */
++const projectName: WslAutoMoveNoticeProjectName = (id, kind) => {
++  const state = useAppStore.getState()
++  return kind === 'folder'
++    ? selectFolderWorkspaceOnHost(state, id, LOCAL_EXECUTION_HOST_ID)?.name
++    : state.repos.find(
++        (repo) => repo.id === id && getRepoExecutionHostId(repo) === LOCAL_EXECUTION_HOST_ID
++      )?.displayName
+ }
+ 
+ /** `choicesLoaded`: main read the saved choices, so a missing record means none, not one unread. */
+@@ -92,7 +107,7 @@ export function followWslMoveOrchestratorStatus(): () => void {
+     }
+     loaded = true
+     useWslMoveOrchestratorStatus.setState({ records: next, choicesLoaded })
+-    showWslAutoMoveNotices(list, repoName)
++    showWslAutoMoveNotices(list, projectName)
+   })
+   void window.api.wslMove.listOrchestrator().then((list) => {
+     // A live update that arrived first is newer; null means main's first publish is the snapshot.
+@@ -100,16 +115,23 @@ export function followWslMoveOrchestratorStatus(): () => void {
+       loaded = true
+       // Main answers a list only once the saved choices are read.
+       useWslMoveOrchestratorStatus.setState({ records: byDistro(list), choicesLoaded: true })
+-      showWslAutoMoveNotices(list, repoName)
++      showWslAutoMoveNotices(list, projectName)
+     }
+   })
+   // After the move's reload the repo lists load after the notice (the host's rows first): redraw
+   // when a repo it could not name gains a name. A repo removed since never redraws it.
+   const stopNames = useAppStore.subscribe((state, previous) => {
+-    if (live && loaded && state.repos !== previous.repos && wslAutoMoveNoticesGainNames(repoName)) {
++    if (
++      live &&
++      loaded &&
++      (state.repos !== previous.repos ||
++        state.projectGroups !== previous.projectGroups ||
++        selectFolderWorkspaces(state) !== selectFolderWorkspaces(previous)) &&
++      wslAutoMoveNoticesGainNames(projectName)
++    ) {
+       showWslAutoMoveNotices(
+         Object.values(useWslMoveOrchestratorStatus.getState().records),
+-        repoName
++        projectName
+       )
+     }
+   })
+diff --git a/src/renderer/src/components/wsl-move/wsl-move-scope-refusal-copy.ts b/src/renderer/src/components/wsl-move/wsl-move-scope-refusal-copy.ts
+index cfa3e6a6cdfba6feab9b1cb138f6e9a68ddca97d..d9ec2efb77ba23baf373bcb068ac759e3e28962c 100644
+--- a/src/renderer/src/components/wsl-move/wsl-move-scope-refusal-copy.ts
++++ b/src/renderer/src/components/wsl-move/wsl-move-scope-refusal-copy.ts
+@@ -52,6 +52,21 @@ export function wslMoveScopeRefusalReason(
+         'wslMove.scopeRefused.movePathDuplicate',
+         'Another project in this move uses the same folder, so it stays on this computer. Remove one of them, then Check again.'
+       )
++    case 'saved-state-blocked':
++      return t(
++        'wslMove.scopeRefused.savedStateBlocked',
++        'Orca can’t move some of its saved data yet, so it stays on this computer.'
++      )
++    case 'shared-automation-blocked':
++      return t(
++        'wslMove.scopeRefused.sharedAutomationBlocked',
++        'It shares an automation with another project, and Orca can’t move some of their saved data yet, so they stay on this computer.'
++      )
++    case 'saved-state-clash':
++      return t(
++        'wslMove.scopeRefused.savedStateClash',
++        'Its saved data clashes with another project in this move, so it stays on this computer.'
++      )
+     case 'outside-workspace-tabs':
+       return outsideWorkspaceTabsReason(refused.outsideWorkspaces ?? [], t)
+     default:
+diff --git a/src/renderer/src/i18n/en-runtime-required.json b/src/renderer/src/i18n/en-runtime-required.json
+index 892b2b255a33fc371d3f60d2333b087f95bce20b..4294d62a087d0e027653ec4d2cd452c864c6ce92 100644
+--- a/src/renderer/src/i18n/en-runtime-required.json
++++ b/src/renderer/src/i18n/en-runtime-required.json
+@@ -4390,10 +4390,16 @@
+       "hostRowOffer_other": "{{count}} projects open this distro's files from Windows."
+     },
+     "orchestrator": {
++      "autoMovedNoticeBlockedNamed_one": "{{count}} project stayed on this computer because Orca can’t move some of its saved data yet: {{names}}. Move projects on the {{distro}} host in Settings says why.",
++      "autoMovedNoticeBlockedNamed_other": "{{count}} projects stayed on this computer because Orca can’t move some of their saved data yet: {{names}}. Move projects on the {{distro}} host in Settings says why.",
++      "autoMovedNoticeBlocked_one": "{{count}} project stayed on this computer because Orca can’t move some of its saved data yet. Move projects on the {{distro}} host in Settings says why.",
++      "autoMovedNoticeBlocked_other": "{{count}} projects stayed on this computer because Orca can’t move some of their saved data yet. Move projects on the {{distro}} host in Settings says why.",
+       "autoMovedNoticeSkippedNamed_one": "{{count}} project stayed on this computer because its folder is already a project on the WSL host: {{names}}. Remove the copy you don’t need. To keep this computer’s copy instead, first remove the project on the {{distro}} host, then use Move projects on that host in Settings.",
+       "autoMovedNoticeSkippedNamed_other": "{{count}} projects stayed on this computer because their folder is already a project on the WSL host: {{names}}. Remove the copy you don’t need. To keep this computer’s copy instead, first remove the project on the {{distro}} host, then use Move projects on that host in Settings.",
+       "autoMovedNoticeSkipped_one": "{{count}} project stayed on this computer because its folder is already a project on the WSL host. Remove the copy you don’t need. To keep this computer’s copy instead, first remove the project on the {{distro}} host, then use Move projects on that host in Settings.",
+-      "autoMovedNoticeSkipped_other": "{{count}} projects stayed on this computer because their folder is already a project on the WSL host. Remove the copy you don’t need. To keep this computer’s copy instead, first remove the project on the {{distro}} host, then use Move projects on that host in Settings."
++      "autoMovedNoticeSkipped_other": "{{count}} projects stayed on this computer because their folder is already a project on the WSL host. Remove the copy you don’t need. To keep this computer’s copy instead, first remove the project on the {{distro}} host, then use Move projects on that host in Settings.",
++      "autoMovedNoticeUnlisted_one": "{{count}} more project also stayed on this computer. Move projects on the {{distro}} host in Settings says why.",
++      "autoMovedNoticeUnlisted_other": "{{count}} more projects also stayed on this computer. Move projects on the {{distro}} host in Settings says why."
+     }
+   }
+ }
+diff --git a/src/renderer/src/i18n/locales/en.json b/src/renderer/src/i18n/locales/en.json
+index 9dfb29ddccefe308fefa94820bf15015081fb4af..683f0df0cda2379fedfb51a33707bcff3c5a3516 100644
+--- a/src/renderer/src/i18n/locales/en.json
++++ b/src/renderer/src/i18n/locales/en.json
+@@ -29746,6 +29746,9 @@
+       "mappedDriveUnverifiable": "Orca couldn’t check where its drive letter points just now. Open the drive in File Explorer so Windows reconnects it, then choose Check again.",
+       "hostPathConflict": "Its folder is already a different project on the WSL host, so it stays on this computer. Remove one of them, then Check again.",
+       "movePathDuplicate": "Another project in this move uses the same folder, so it stays on this computer. Remove one of them, then Check again.",
++      "savedStateBlocked": "Orca can’t move some of its saved data yet, so it stays on this computer.",
++      "sharedAutomationBlocked": "It shares an automation with another project, and Orca can’t move some of their saved data yet, so they stay on this computer.",
++      "savedStateClash": "Its saved data clashes with another project in this move, so it stays on this computer.",
+       "outsideWorkspaceTabsMore": "It has open tabs in folders this distro can’t reach ({{paths}} and {{more}} more). Mount their drives in WSL, or close the terminals, files and browser tabs in those workspaces, then Check again. Chats can stay open.",
+       "outsideWorkspaceTabs": "It has open tabs in a folder this distro can’t reach ({{paths}}). Mount its drive in WSL, or close the terminals, files and browser tabs there, then Check again. Chats can stay open."
+     },
+@@ -29804,7 +29807,13 @@
+       "autoMovedNoticeSkippedNamesMore": "{{names}} and {{others}} more",
+       "autoMovedNoticeOk": "OK",
+       "autoStoppedNotice": "Orca stopped moving your {{distro}} projects on its own.",
+-      "autoStoppedNoticeDetail": "Check the {{distro}} host in Settings, then choose Check again."
++      "autoStoppedNoticeDetail": "Check the {{distro}} host in Settings, then choose Check again.",
++      "autoMovedNoticeBlockedNamed_one": "{{count}} project stayed on this computer because Orca can’t move some of its saved data yet: {{names}}. Move projects on the {{distro}} host in Settings says why.",
++      "autoMovedNoticeBlockedNamed_other": "{{count}} projects stayed on this computer because Orca can’t move some of their saved data yet: {{names}}. Move projects on the {{distro}} host in Settings says why.",
++      "autoMovedNoticeBlocked_one": "{{count}} project stayed on this computer because Orca can’t move some of its saved data yet. Move projects on the {{distro}} host in Settings says why.",
++      "autoMovedNoticeBlocked_other": "{{count}} projects stayed on this computer because Orca can’t move some of their saved data yet. Move projects on the {{distro}} host in Settings says why.",
++      "autoMovedNoticeUnlisted_one": "{{count}} more project also stayed on this computer. Move projects on the {{distro}} host in Settings says why.",
++      "autoMovedNoticeUnlisted_other": "{{count}} more projects also stayed on this computer. Move projects on the {{distro}} host in Settings says why."
+     },
+     "bridgePrompt": {
+       "label": "Move projects to the {{distro}} host",
+diff --git a/src/shared/orcad-migration/orcad-migration-client-state-parsing.ts b/src/shared/orcad-migration/orcad-migration-client-state-parsing.ts
+index 99d35003f6938bd59435073bf2b22375d3415bc1..8bac0ac92a7cd97f6d12d05be264913c96856580 100644
+--- a/src/shared/orcad-migration/orcad-migration-client-state-parsing.ts
++++ b/src/shared/orcad-migration/orcad-migration-client-state-parsing.ts
+@@ -24,12 +24,12 @@ export const MAX_ORCAD_MIGRATION_SAVED_PORT_FORWARDS = 256
+ export function parseClientHostedBrowserCloseIntents(
+   value: unknown
+ ): OrcadMigrationClientHostedBrowserCloseIntent[] {
+-  if (
+-    !Array.isArray(value) ||
+-    value.length > MAX_ORCAD_MIGRATION_CLIENT_HOSTED_BROWSER_CLOSE_INTENTS
+-  ) {
++  if (!Array.isArray(value)) {
+     throw new Error('orcad_migration_dormant_client_close_intents_invalid')
+   }
++  if (value.length > MAX_ORCAD_MIGRATION_CLIENT_HOSTED_BROWSER_CLOSE_INTENTS) {
++    throw new Error('orcad_migration_dormant_client_close_intents_too_many')
++  }
+   const seen = new Set<string>()
+   return value.map((entry) => {
+     const record = requiredRecord(entry, 'orcad_migration_dormant_client_close_intent_invalid')
+diff --git a/src/shared/orcad-migration/orcad-migration-wsl-source-validation.ts b/src/shared/orcad-migration/orcad-migration-wsl-source-validation.ts
+index 140888d257bb3e65e2fd827a05fb9b7b90d38d33..e7ab38dbf0672bfb8f16e0eddcff12e9b27619df 100644
+--- a/src/shared/orcad-migration/orcad-migration-wsl-source-validation.ts
++++ b/src/shared/orcad-migration/orcad-migration-wsl-source-validation.ts
+@@ -10,6 +10,13 @@ import {
+ } from './orcad-migration-manifest-fields'
+ import { isOrcadMigrationLocalWslSource } from './orcad-migration-source-kind'
+ 
++function scopeIds(value: unknown, maximum: number, invalid: string): string[] {
++  if (Array.isArray(value) && value.length > maximum) {
++    throw new Error('orcad_migration_manifest_source_too_many')
++  }
++  return boundedStringArray(value, maximum, invalid)
++}
++
+ export function parseLocalWslSource(
+   value: Record<string, unknown>
+ ): OrcadMigrationLocalWslManifestSource {
+@@ -27,12 +34,12 @@ export function parseLocalWslSource(
+     ...(value.distroGuid === undefined
+       ? {}
+       : { distroGuid: requiredString(value.distroGuid, 'source.distroGuid') }),
+-    scopeRepoIds: boundedStringArray(
++    scopeRepoIds: scopeIds(
+       value.scopeRepoIds,
+       MAX_ORCAD_MIGRATION_REPOSITORIES,
+       'source.scopeRepoIds_invalid'
+     ),
+-    scopeFolderWorkspaceIds: boundedStringArray(
++    scopeFolderWorkspaceIds: scopeIds(
+       value.scopeFolderWorkspaceIds,
+       MAX_ORCAD_MIGRATION_FOLDER_WORKSPACES,
+       'source.scopeFolderWorkspaceIds_invalid'
+diff --git a/src/shared/worktree/lineage/cross-store-lineage-move-refusal.ts b/src/shared/worktree/lineage/cross-store-lineage-move-refusal.ts
+index 2eedd4f97354f716f8ae9f785d16d436172f3d76..3a2ad88467441e4aa7790e351bced22b2b0b5b4d 100644
+--- a/src/shared/worktree/lineage/cross-store-lineage-move-refusal.ts
++++ b/src/shared/worktree/lineage/cross-store-lineage-move-refusal.ts
+@@ -10,6 +10,9 @@ type MoveSourceState = Pick<
+   'crossStoreLineageByChildKey' | 'worktreeMeta' | 'folderWorkspaces'
+ >
+ 
++/** Its message is user-facing: it names the workspace and what to do. */
++export class CrossStoreLinkedWorkspaceMoveError extends Error {}
++
+ /** Moves don't carry links to a parent on another machine; refuse before anything changes. */
+ export function assertNoCrossStoreLinkedWorkspaceInMove(
+   state: MoveSourceState,
+@@ -18,7 +21,7 @@ export function assertNoCrossStoreLinkedWorkspaceInMove(
+   // Raw keys: an entry this build can't read still names a linked child.
+   const linked = Object.keys(state.crossStoreLineageByChildKey ?? {}).find(inMove)
+   if (linked !== undefined) {
+-    throw new Error(
++    throw new CrossStoreLinkedWorkspaceMoveError(
+       `"${workspaceName(state, linked)}" is nested under a workspace on another machine. Remove its parent, then move the project. Nothing was changed.`
+     )
+   }
+diff --git a/src/shared/wsl-move/wsl-move-driver-types.ts b/src/shared/wsl-move/wsl-move-driver-types.ts
+index 013d8ffce72c2de6b8fe9492dfb291e84f108a9a..db26e88e5b45398ca59f4eefb727ba6372a15763 100644
+--- a/src/shared/wsl-move/wsl-move-driver-types.ts
++++ b/src/shared/wsl-move/wsl-move-driver-types.ts
+@@ -179,6 +179,8 @@ export type WslMoveRefusedProject = {
+   kind: 'repo' | 'folder-workspace'
+   id: string
+   reason: string
++  /** User-facing: which saved state can't move. */
++  details?: string[]
+   /** With `outside-workspace-tabs`: the workspace folders whose tabs keep it here. */
+   outsideWorkspaces?: string[]
+ }
+diff --git a/src/shared/wsl-move/wsl-move-orchestrator-types.ts b/src/shared/wsl-move/wsl-move-orchestrator-types.ts
+index 5790049a6bf5c3d47d16ef845e60c09f29bceb89..39a792dc4c4d90b745aa4e0f255c85e196cfe3b4 100644
+--- a/src/shared/wsl-move/wsl-move-orchestrator-types.ts
++++ b/src/shared/wsl-move/wsl-move-orchestrator-types.ts
+@@ -157,8 +157,8 @@ export type WslMoveOrchestratorRecord = {
+ export type WslMoveOrchestratorNotice =
+   /**
+    * It moved the distro's projects. `pending`: it may have reached the host; shown once committed.
+-   * `skipped`: repos it left on this computer because their folder is already a project on the
+-   * host or another moved project's (ids and reasons only, at most WSL_MOVE_NOTICE_SKIPPED_MAX);
++   * `skipped`: projects it left on this computer (ids and reasons only, at most
++   * WSL_MOVE_NOTICE_SKIPPED_MAX);
+    * `skippedMore` counts any past that.
+    */
+   | {
+@@ -171,18 +171,29 @@ export type WslMoveOrchestratorNotice =
+   /** It stopped for good and needs the user. */
+   | { kind: 'needs-attention'; reason: WslMoveOrchestratorParkReason }
+   /**
+-   * It found nothing it could move: every project left is a repo whose folder is already a project
+-   * on the host, or another's of this distro. Same shape as a moved notice's `skipped`.
++   * It found nothing it could move: every project left has a reason to stay. Same shape as a
++   * moved notice's `skipped`.
+    */
+   | { kind: 'left-behind'; skipped: WslMoveNoticeSkipped[]; skippedMore?: number }
+ 
+ /** The most skipped repos a moved notice keeps; the rest are only counted. */
+ export const WSL_MOVE_NOTICE_SKIPPED_MAX = 20
+ 
+-/** A repo an automatic move left on this computer, and why (see wsl-move-host-path-conflicts). */
++/** Why a project stays that the user hears of once: a path conflict, or saved state that can't move. */
++export const WSL_MOVE_NOTICE_SKIPPED_REASONS = [
++  'host-path-conflict',
++  'move-path-duplicate',
++  'saved-state-blocked',
++  'shared-automation-blocked',
++  'saved-state-clash'
++] as const
++
++/** A project an automatic move left on this computer, and why. */
+ export type WslMoveNoticeSkipped = {
+   id: string
+-  reason: 'host-path-conflict' | 'move-path-duplicate'
++  /** Absent for a repo, as older builds wrote it. */
++  kind?: 'folder'
++  reason: (typeof WSL_MOVE_NOTICE_SKIPPED_REASONS)[number]
+ }
+ 
+ /** One moved project a replaced distro's host could not re-take. */
