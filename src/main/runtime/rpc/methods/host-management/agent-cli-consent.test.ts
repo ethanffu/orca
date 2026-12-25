@@ -280,6 +280,28 @@ it.each(['known-failure', 'indeterminate'] as const)(
   }
 )
 
+it('recovers an uncertain save after the first-day default advances', async () => {
+  const { runtime, store, owner } = setup()
+  registerAgentCliConsent(runtime, store)
+  store.updateSettings({ agentCliAutoUpdateDefault: { installedVersion: '1.0.0', startsAt: 1 } })
+  await store.flushPendingOrThrowAsync()
+  const initial = await get.handler({}, owner)
+  vi.spyOn(ProfileStateSqliteAuthority.prototype, 'writeSerializedDomains').mockImplementationOnce(
+    () => {
+      throw new ProfileStateWriterError('io', 'disk full', 'indeterminate')
+    }
+  )
+  await expect(
+    set.handler({ mode: 'off', expectedRevision: initial.revision }, owner)
+  ).rejects.toThrow('disk full')
+  store.updateSettings({ agentCliAutoUpdateDefault: 'on' })
+  const confirmed = await get.handler({}, owner)
+  expect(confirmed.explicit).toBe(false)
+  await expect(
+    set.handler({ mode: 'off', expectedRevision: confirmed.revision }, owner)
+  ).resolves.toMatchObject({ effective: 'off' })
+})
+
 it('activates only after scheduler commitment and headless continuation, keeping timer-only hosts idle', async () => {
   const { runtime, store, owner, paired } = setup()
   Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })

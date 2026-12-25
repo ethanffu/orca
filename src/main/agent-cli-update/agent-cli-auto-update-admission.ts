@@ -1,6 +1,6 @@
 import { lstat, readFile, readlink, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { isTuiAgentEnabled } from '../../shared/agent-launch/catalog/tui-agent-selection'
 import { hasExplicitTuiLaunchCommand } from '../../shared/agent-launch/startup/tui-agent-launch-command-override'
@@ -138,8 +138,21 @@ export async function isAgentCliAutoUpdateEligible({
       return false
     }
     const managed = claudeManagedSettingsFile()
+    const launchManaged = claudeManagedSettingsFile(env)
+    if (managed !== launchManaged) {
+      // The updater runs from home, so divergent relative paths are ambiguous.
+      if (!isAbsolute(managed) || !isAbsolute(launchManaged) || !(await absent(launchManaged))) {
+        return false
+      }
+      const launchDir = dirname(launchManaged)
+      if (
+        launchDir !== dirname(managed) &&
+        !(await absent(join(launchDir, 'managed-settings.d')))
+      ) {
+        return false
+      }
+    }
     return (
-      managed === claudeManagedSettingsFile(env) &&
       (await absent(managed)) &&
       (await absent(join(dirname(managed), 'managed-settings.d'))) &&
       (await permitsUpdates(join(home, '.claude/settings.json'), explicitAuto)) &&

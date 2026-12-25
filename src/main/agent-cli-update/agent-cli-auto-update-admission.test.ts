@@ -78,6 +78,27 @@ describe.skipIf(process.platform === 'win32')('native CLI admission', () => {
     settings.agentCliUpdateMode = 'off'
     expect(await agentCliAutoUpdateOffer(settings, true)).toBeUndefined()
   })
+  it('requires both managed locations to be clear when launch and desktop paths differ', async () => {
+    const input = candidate()
+    const folder = join(root, 'launch')
+    await mkdir(folder)
+    const env = { ...input.cli.env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: folder }
+    const eligible = () => isAgentCliAutoUpdateEligible({ ...input, cli: { ...input.cli, env } })
+    expect(await eligible()).toBe(true)
+    env.CLAUDE_CODE_MANAGED_SETTINGS_PATH = 'relative-policy'
+    expect(await eligible()).toBe(false)
+    env.CLAUDE_CODE_MANAGED_SETTINGS_PATH = folder
+    for (const dir of [root, folder]) {
+      const dropIns = join(dir, 'managed-settings.d')
+      await mkdir(dropIns)
+      expect(await eligible()).toBe(false)
+      await rm(dropIns, { recursive: true })
+      const file = join(dir, 'managed-settings.json')
+      await writeFile(file, '{}')
+      expect(await eligible()).toBe(false)
+      await rm(file)
+    }
+  })
   it('distinguishes startup suppression from a user opt-out or policy lock', async () => {
     const input = { ...candidate(), explicitAuto: true }
     expect(await isAgentCliAutoUpdateEligible(input)).toBe(true)
