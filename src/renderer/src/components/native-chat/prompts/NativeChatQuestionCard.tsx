@@ -2,14 +2,13 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { useNativeChatQuestionForm } from './use-native-chat-question-form'
 import { cn } from '@/lib/class-names'
 import { useTranslate } from '@/i18n/use-translate'
-import { NativeChatQuestionText } from './NativeChatQuestionText'
-import { NativeChatQuestionOption } from './NativeChatQuestionOption'
 import { CONFIRM_LABEL, NativeChatQuestionConfirmButton } from './NativeChatQuestionConfirmButton'
 import {
   NativeChatQuestionCardHeader,
   nativeChatQuestionCardLabel
 } from './NativeChatQuestionCardHeader'
 import { NativeChatQuestionAnswerField } from './NativeChatQuestionAnswerField'
+import { NativeChatQuestionContextOverlay } from './NativeChatQuestionContextOverlay'
 import { NativeChatQuestionAttachmentChips } from './NativeChatQuestionAttachments'
 import type { AskAnswerSelection } from '../../../../../shared/native-chat/input/questions/native-chat-ask-answer'
 import { usePromptCardColumn } from './NativeChatPromptCollapse'
@@ -20,9 +19,15 @@ import { useNativeChatQuestionStepHeight } from './use-native-chat-question-step
 import {
   foldNativeChatQuestionOnEscape,
   confirmNativeChatQuestionOnCardEnter,
+  NativeChatQuestionBackButton,
+  NativeChatQuestionBackToDraftButton,
+  NativeChatQuestionOptionsList,
   nativeChatQuestionFooterClassName,
   nativeChatQuestionSurfaceClassName,
-  type NativeChatQuestionCardProps
+  renderNativeChatQuestionContent,
+  useSyncTextareaRef,
+  type NativeChatQuestionCardProps,
+  type NativeChatQuestionContextHandle
 } from './NativeChatQuestionCardParts'
 import { useNativeChatDockRefit } from '../pane/dock/use-native-chat-dock-fit'
 import {
@@ -63,6 +68,13 @@ export function NativeChatQuestionCard({
   const column = usePromptCardColumn('px-3 pb-4 sm:px-4')
   const cardRef = useRef<HTMLDivElement>(null)
   const surfaceRef = useRef<HTMLDivElement>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const headerRef = useRef<HTMLDivElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const returnDraftBtnRef = useRef<HTMLButtonElement>(null)
+  const controllerRef = useRef<NativeChatQuestionContextHandle>(null)
+  const [hasReturnDraft, setHasReturnDraft] = useState(false)
+  const setAnswerNode = useSyncTextareaRef(textareaRef, answerInputRef)
   const blocked = isSubmitting || isCancelling
   // An upload still on its way holds the answer, as it holds a message.
   const waitsOnFiles = attachments?.pending === true
@@ -272,6 +284,7 @@ export function NativeChatQuestionCard({
     fn ? () => (autoAdvance.cancel(), fn()) : undefined
   const cancel = stopThen(onCancel)
   const collapse = stopThen(onCollapse)
+  const questionRendered = renderNativeChatQuestionContent(q.question, look)
 
   return (
     <div
@@ -292,7 +305,7 @@ export function NativeChatQuestionCard({
       aria-busy={isSubmitting}
       onKeyDown={(event) => {
         if (!confirmNativeChatQuestionOnCardEnter(event, currentAnswered, () => confirm(true))) {
-          foldNativeChatQuestionOnEscape(event, isSubmitting ? undefined : collapse)
+          foldNativeChatQuestionOnEscape(event, isSubmitting ? undefined : collapse, controllerRef)
         }
       }}
     >
@@ -310,24 +323,17 @@ export function NativeChatQuestionCard({
             className={nativeChatQuestionSurfaceClassName(joinedAbove !== null, look)}
           >
             <div
+              ref={scrollRef}
               data-native-chat-dock-clip
               data-native-chat-typed-only={typedOnly || undefined}
               className="native-chat-question-card-scroll scrollbar-sleek flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain"
             >
               <NativeChatQuestionCardHeader
+                ref={headerRef}
                 steps={prompt.questions.map((_, i) => ({ answered: answeredAt(i) }))}
                 index={index}
                 icon={!typedOnly}
-                question={
-                  look?.renderQuestion ? (
-                    look.renderQuestion(q.question)
-                  ) : (
-                    <NativeChatQuestionText
-                      content={q.question}
-                      className="break-words [overflow-wrap:anywhere] [&_p]:my-0 [&_.native-chat-p+p]:mt-2"
-                    />
-                  )
-                }
+                question={questionRendered}
                 disabled={isSubmitting}
                 cancelDisabled={isCancelling}
                 onGoTo={goTo}
@@ -339,30 +345,12 @@ export function NativeChatQuestionCard({
                 data-native-chat-dock-unsqueezed
                 className="native-chat-question-card-body flex min-h-0 shrink-0 flex-col overflow-visible"
               >
-                {q.options.length > 0 ? (
-                  // Padded so each tile's outside focus outline clears the scroll clip.
-                  <div
-                    // Two choices stay in view to compare before the transcript keeps its larger share.
-                    data-native-chat-dock-floor-items={2}
-                    className="native-chat-question-card-options min-h-0 shrink-0 overflow-visible px-3.5 pt-2.5 pb-1"
-                  >
-                    <div data-native-chat-dock-content className="flex flex-col gap-1.5">
-                      {q.options.map((opt, i) => (
-                        <NativeChatQuestionOption
-                          key={`${i}:${opt.label}`}
-                          badge={String(i + 1)}
-                          label={opt.label}
-                          description={opt.description}
-                          preview={opt.preview}
-                          selected={(selections[index] ?? []).includes(i)}
-                          disabled={isSubmitting}
-                          onSelect={() => pickOption(i)}
-                          onEnter={() => pickOption(i, 'enter')}
-                        />
-                      ))}
-                    </div>
-                  </div>
-                ) : null}
+                <NativeChatQuestionOptionsList
+                  options={q.options}
+                  selected={selections[index] ?? []}
+                  disabled={isSubmitting}
+                  onPick={pickOption}
+                />
                 {questionAllowsOther ? (
                   <NativeChatQuestionAnswerField
                     step={index}
@@ -373,11 +361,11 @@ export function NativeChatQuestionCard({
                     disabled={isSubmitting}
                     takesFocus={q.options.length === 0}
                     placeholder={answerPlaceholder}
-                    inputRef={answerInputRef}
+                    inputRef={setAnswerNode}
                     onChange={(value) => setOther(index, value)}
                     onPointerChoose={() => {
                       autoAdvance.cancel()
-                      if ((otherText[index] ?? '').trim().length > 0) {
+                      if ((otherText[index] ?? '').trim()) {
                         chooseTypedAnswer(index)
                       }
                     }}
@@ -400,16 +388,11 @@ export function NativeChatQuestionCard({
               data-native-chat-dock-pinned
               className={nativeChatQuestionFooterClassName(typedOnly, index > 0)}
             >
-              {index > 0 ? (
-                <button
-                  type="button"
-                  disabled={isSubmitting}
-                  onClick={() => goTo(index - 1)}
-                  className="inline-flex h-8 shrink-0 items-center rounded-lg px-3 @max-[17rem]/question-footer:px-1.5 text-[length:calc(var(--chat-ui-size,var(--text-sm))*13/14)] font-semibold text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground/45 disabled:opacity-50"
-                >
-                  {t('components.native-chat.question.back', 'Back')}
-                </button>
-              ) : null}
+              <NativeChatQuestionBackButton
+                show={index > 0}
+                disabled={isSubmitting}
+                onBack={() => goTo(index - 1)}
+              />
               <NativeChatQuestionConfirmButton
                 label={
                   isSubmitting
@@ -426,7 +409,27 @@ export function NativeChatQuestionCard({
                 disabled={blocked || waitsOnFiles || nothingToSend || confirmBlocked}
                 onConfirm={() => confirm()}
               />
+              <NativeChatQuestionBackToDraftButton
+                show={hasReturnDraft}
+                disabled={isSubmitting}
+                buttonRef={returnDraftBtnRef}
+                onReturn={() => controllerRef.current?.returnToDraft()}
+              />
             </div>
+            <NativeChatQuestionContextOverlay
+              stepIndex={index}
+              totalSteps={total}
+              questionPlainText={q.question}
+              questionRendered={questionRendered}
+              cardRef={cardRef}
+              scrollRef={scrollRef}
+              headerRef={headerRef}
+              textareaRef={textareaRef}
+              returnDraftBtnRef={returnDraftBtnRef}
+              controllerRef={controllerRef}
+              hasReturnDraft={hasReturnDraft}
+              onReturnDraftChange={setHasReturnDraft}
+            />
           </div>
         </div>
       </div>

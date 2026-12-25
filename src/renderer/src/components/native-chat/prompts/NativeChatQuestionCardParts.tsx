@@ -1,7 +1,10 @@
 // Pieces of the question card: another surface's look and draft for it, Enter on the card, Escape to fold it, and its box classes.
-import { useEffect, useEffectEvent, type RefObject } from 'react'
+import { useCallback, useEffect, useEffectEvent, type RefObject } from 'react'
+import { useTranslate } from '@/i18n/use-translate'
 import { isEditableTarget } from '@/lib/text-input/focus/editable-target'
 import { cn } from '@/lib/class-names'
+import { NativeChatQuestionOption } from './NativeChatQuestionOption'
+import { NativeChatQuestionText } from './NativeChatQuestionText'
 import type { AgentJournalFreeTextInput } from '../../../../../shared/agent-session/journal/agent-session-journal-types'
 import type { AskAnswerSelection } from '../../../../../shared/native-chat/input/questions/native-chat-ask-answer'
 import type { AskPrompt } from '../../../../../shared/native-chat/input/questions/native-chat-ask-types'
@@ -67,22 +70,147 @@ export function useReportNativeChatQuestionDraft(
   useEffect(() => report(), [selections, otherText])
 }
 
-/** Escape folds the card, unless it comes from a text field: Escape there is editing, and folding would
- *  hide the draft. */
+/** Escape closes an active context overlay first, then folds the card unless it comes from a text field. */
 export function foldNativeChatQuestionOnEscape(
   event: React.KeyboardEvent,
-  collapse: (() => void) | undefined
+  collapse: (() => void) | undefined,
+  controllerRef?: RefObject<NativeChatQuestionContextHandle | null>
 ): void {
-  if (
-    event.key === 'Escape' &&
-    !event.nativeEvent.isComposing &&
-    collapse &&
-    !isEditableTarget(event.target)
-  ) {
+  if (event.key !== 'Escape' || event.nativeEvent.isComposing) {
+    return
+  }
+  if (controllerRef?.current?.handleEscape()) {
+    event.preventDefault()
+    event.stopPropagation()
+    return
+  }
+  if (collapse && !isEditableTarget(event.target)) {
     event.preventDefault()
     event.stopPropagation()
     collapse()
   }
+}
+
+export type NativeChatQuestionContextHandle = {
+  handleEscape: () => boolean
+  returnToDraft: () => void
+}
+
+export function useSyncTextareaRef(
+  localRef: RefObject<HTMLTextAreaElement | null>,
+  externalRef?: RefObject<HTMLTextAreaElement | null>
+): (node: HTMLTextAreaElement | null) => void {
+  return useCallback(
+    (node: HTMLTextAreaElement | null): void => {
+      localRef.current = node
+      if (externalRef) {
+        externalRef.current = node
+      }
+    },
+    [localRef, externalRef]
+  )
+}
+
+export function NativeChatQuestionOptionsList({
+  options,
+  selected,
+  disabled,
+  onPick
+}: {
+  options: readonly AskPrompt['questions'][number]['options'][number][]
+  selected: readonly number[]
+  disabled: boolean
+  onPick: (index: number, via?: 'pointer' | 'enter') => void
+}): React.JSX.Element | null {
+  if (options.length === 0) {
+    return null
+  }
+  return (
+    <div
+      data-native-chat-dock-floor-items={2}
+      className="native-chat-question-card-options min-h-0 shrink-0 overflow-visible px-3.5 pt-2.5 pb-1"
+    >
+      <div data-native-chat-dock-content className="flex flex-col gap-1.5">
+        {options.map((opt, i) => (
+          <NativeChatQuestionOption
+            key={`${i}:${opt.label}`}
+            badge={String(i + 1)}
+            label={opt.label}
+            description={opt.description}
+            preview={opt.preview}
+            selected={selected.includes(i)}
+            disabled={disabled}
+            onSelect={() => onPick(i)}
+            onEnter={() => onPick(i, 'enter')}
+          />
+        ))}
+      </div>
+    </div>
+  )
+}
+
+export function renderNativeChatQuestionContent(
+  content: string,
+  look?: NativeChatQuestionCardLook
+): React.ReactNode {
+  return look?.renderQuestion ? (
+    look.renderQuestion(content)
+  ) : (
+    <NativeChatQuestionText
+      content={content}
+      className="break-words [overflow-wrap:anywhere] [&_p]:my-0 [&_.native-chat-p+p]:mt-2"
+    />
+  )
+}
+
+const FOOTER_SECONDARY_BTN =
+  'inline-flex h-8 shrink-0 items-center rounded-lg text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground/45 disabled:opacity-50'
+
+export function NativeChatQuestionBackButton({
+  show,
+  disabled,
+  onBack
+}: {
+  show: boolean
+  disabled: boolean
+  onBack: () => void
+}): React.JSX.Element | null {
+  const t = useTranslate()
+  return show ? (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onBack}
+      className={`${FOOTER_SECONDARY_BTN} px-3 @max-[17rem]/question-footer:px-1.5 text-[length:calc(var(--chat-ui-size,var(--text-sm))*13/14)] font-semibold`}
+    >
+      {t('components.native-chat.question.back', 'Back')}
+    </button>
+  ) : null
+}
+
+export function NativeChatQuestionBackToDraftButton({
+  show,
+  disabled,
+  buttonRef,
+  onReturn
+}: {
+  show: boolean
+  disabled: boolean
+  buttonRef: RefObject<HTMLButtonElement | null>
+  onReturn: () => void
+}): React.JSX.Element | null {
+  const t = useTranslate()
+  return show ? (
+    <button
+      ref={buttonRef}
+      type="button"
+      disabled={disabled}
+      onClick={onReturn}
+      className={`${FOOTER_SECONDARY_BTN} px-2.5 text-xs font-medium`}
+    >
+      {t('components.native-chat.question.backToDraft', 'Back to draft')}
+    </button>
+  ) : null
 }
 
 /** Enter on the card itself confirms an answered step; a child's own Enter never lands here as target.
@@ -123,8 +251,8 @@ export function nativeChatQuestionSurfaceClassName(
 
 export function nativeChatQuestionFooterClassName(typedOnly: boolean, hasBack: boolean): string {
   return cn(
-    'native-chat-question-card-footer relative flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1',
-    typedOnly ? 'p-1.5' : 'px-3.5 pt-3 pb-3.5',
+    'native-chat-question-card-footer relative flex shrink-0 flex-wrap items-center justify-start gap-x-2 gap-y-1',
+    typedOnly ? 'px-3.5 py-2' : 'px-3.5 pt-3 pb-3.5',
     hasBack && '@container/question-footer'
   )
 }

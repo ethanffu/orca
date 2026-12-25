@@ -31,7 +31,7 @@ export function NativeChatQuestionConfirmButton({
       disabled={disabled}
       onClick={onConfirm}
       className={cn(
-        'ml-auto inline-flex min-h-8 max-w-full @max-[17rem]/question-footer:min-w-0 @max-[17rem]/question-footer:flex-[1_1_6em] @max-[17rem]/question-footer:px-2 items-center justify-center rounded-lg border px-3.5 py-1 text-balance wrap-anywhere text-[length:calc(var(--chat-ui-size,var(--text-sm))*13/14)] font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground/45 disabled:cursor-default disabled:opacity-50',
+        'inline-flex min-h-8 max-w-full @max-[17rem]/question-footer:min-w-0 @max-[17rem]/question-footer:flex-[1_1_6em] @max-[17rem]/question-footer:px-2 items-center justify-center rounded-lg border px-3.5 py-1 text-balance wrap-anywhere text-[length:calc(var(--chat-ui-size,var(--text-sm))*13/14)] font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground/45 disabled:cursor-default disabled:opacity-50',
         // min-w fits 'Submit ↵', so the answer field keeps its width when Skip turns into Submit.
         !hugsLabel && 'min-w-[min(100%,calc(var(--spacing)*23))]',
         answered

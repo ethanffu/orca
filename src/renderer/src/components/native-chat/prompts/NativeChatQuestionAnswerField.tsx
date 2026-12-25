@@ -1,7 +1,8 @@
 import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
-import { useId, type RefObject } from 'react'
+import { useId, type Ref } from 'react'
 import { Check, Pencil } from 'lucide-react'
 import { cn } from '@/lib/class-names'
+import { isMacPlatform } from '../pane/routing/native-chat-shortcut'
 import { NativeChatQuestionAttachButton } from './NativeChatQuestionAttachments'
 import type { NativeChatQuestionAttachments } from './use-native-chat-question-attachments'
 import { stripHiddenCharactersFromEdit } from '../../../../../shared/text/prompt-hidden-characters'
@@ -40,7 +41,7 @@ export function NativeChatQuestionAnswerField({
   /** The card has no options, so opening it focuses this field. */
   takesFocus: boolean
   placeholder: string
-  inputRef?: RefObject<HTMLTextAreaElement | null>
+  inputRef?: Ref<HTMLTextAreaElement>
   onChange: (value: string) => void
   onPointerChoose: () => void
   onEnter: () => void
@@ -67,6 +68,22 @@ export function NativeChatQuestionAnswerField({
   return (
     <>
       <div
+        onPointerDown={(e) => {
+          const field = e.currentTarget.querySelector('textarea')
+          if (
+            !field ||
+            disabled ||
+            e.target === field ||
+            (e.target instanceof Element && e.target.closest('button'))
+          ) {
+            return
+          }
+          e.preventDefault()
+          if (document.activeElement !== field) {
+            field.focus({ preventScroll: true })
+            field.setSelectionRange(field.value.length, field.value.length)
+          }
+        }}
         className={cn(
           // Sized like an option row; under the options, mt-0.5 plus their pb-1 matches their 6px gap.
           // The ring is inset: the card body's fade mask clips anything drawn outside it.
@@ -102,6 +119,15 @@ export function NativeChatQuestionAnswerField({
             onChange={(e) => take(e.target, false)}
             onClick={onPointerChoose}
             onPaste={attach?.paste}
+            onKeyDown={(e) => {
+              const mod = isMacPlatform() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey
+              if (e.key === 'Enter' && mod && !e.altKey && !e.shiftKey) {
+                e.preventDefault()
+                if (!e.repeat) {
+                  onEnter()
+                }
+              }
+            }}
             placeholder={placeholder}
             className="min-h-16 min-w-0 flex-1 resize-none overflow-y-hidden bg-transparent [field-sizing:content] text-sm text-foreground outline-none placeholder:text-muted-foreground disabled:cursor-default disabled:opacity-50"
           />
