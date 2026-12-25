@@ -66,8 +66,7 @@ async function resolveBundledSourceSha256(
 
 /** Makes the JIT heap collect sooner; the daemon entry removes both before any terminal starts. */
 export const JIT_DAEMON_MEMORY_ENV = {
-  BUN_OPTIONS: '--smol',
-  BUN_JSC_forceRAMSize: String(256 * 1024 * 1024)
+  BUN_OPTIONS: '--smol'
 } as const
 
 /** The JIT runtime holds only `daemon-entry`, so the provider relay never uses it. */

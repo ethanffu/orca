@@ -40,7 +40,7 @@ const compiled = compileWithBun(
     '--compile',
     '--minify',
     '--trim',
-    '--bytecode',
+    '--aot',
     '--format=esm',
     ...BUN_AOT_TYPED_SOURCE_ARGS,
     '--no-compile-autoload-dotenv',
