@@ -43,12 +43,14 @@ const PhoneAccountRecord = lazyZodSchema(() =>
     session: PhoneSession.nullable(),
     attempt: SignInAttempt.nullable(),
     /** Refresh tokens of sign-ins that ended here and that the service has not heard of yet. */
-    ended: z.array(z.string())
+    ended: z.array(z.string()),
+    /** A sign-in truly ended, and what it opened is still on this phone. Never inferred from a missing session. */
+    signInOver: z.boolean().default(false)
   })
 )
 type PhoneAccountRecord = z.infer<typeof PhoneAccountRecord>
 
-const EMPTY: PhoneAccountRecord = { session: null, attempt: null, ended: [] }
+const EMPTY: PhoneAccountRecord = { session: null, attempt: null, ended: [], signInOver: false }
 
 async function read(): Promise<PhoneAccountRecord> {
   if ((await AsyncStorage.getItem(IN_USE_KEY)) === null) {
@@ -67,7 +69,7 @@ async function read(): Promise<PhoneAccountRecord> {
 }
 
 async function write(record: PhoneAccountRecord): Promise<void> {
-  if (record.session || record.attempt || record.ended.length > 0) {
+  if (record.session || record.attempt || record.ended.length > 0 || record.signInOver) {
     await writePairingKeychainItem(KEYCHAIN_KEY, JSON.stringify(record))
     // Last: set before a write that fails, it would bring back what an earlier install left there.
     await AsyncStorage.setItem(IN_USE_KEY, '1')

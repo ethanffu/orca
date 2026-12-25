@@ -129,6 +129,8 @@ async function startApp() {
   const { createServicePhoneAccount } = await import('./service-phone-account')
   const account = createServicePhoneAccount('https://login.example.com')
   account.start()
+  // As the app does, which then has no computers to take off the phone.
+  account.subscribe(() => void (account.signInMark().over && account.clearedUp()))
   return account
 }
 

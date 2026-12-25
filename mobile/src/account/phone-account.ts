@@ -66,6 +66,12 @@ export type PhoneAccount = {
    * to show, once, when no open sheet is waiting to show it.
    */
   takeReturn: (url: string) => Promise<SignInProblem | null>
+  /**
+   * `current` names this phone's sign-in by its public key. `over`: one has ended, by the person or on the
+   * service's word, and `clearedUp` has not said yet that what it opened is gone.
+   */
+  signInMark: () => { current: string | null; over: boolean }
+  clearedUp: () => Promise<void>
   /** Runs while the app does; returns its stop. */
   start: () => () => void
 }
@@ -78,6 +84,8 @@ const OFF: PhoneAccount = {
   ...noAccountDeletion,
   freshToken: async () => ({ status: 'unavailable' }),
   takeReturn: async () => null,
+  signInMark: () => ({ current: null, over: false }),
+  clearedUp: async () => {},
   start: () => () => {}
 }
 

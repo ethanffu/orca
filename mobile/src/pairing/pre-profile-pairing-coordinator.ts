@@ -1,4 +1,5 @@
 import { Platform } from 'react-native'
+import { countAsPairedByCode } from '../account/computers/opened-computers'
 import { connect, type ConnectOptions } from '../transport/rpc/direct-rpc-connect'
 import { resolvePairingHostIdentity, savePairedHost } from '../host-catalog/host-store'
 import type { PairingOffer } from '../../../src/shared/remote-runtime/pairing/mobile-relay-pairing-offer'
@@ -64,6 +65,7 @@ type Dependencies = {
   exchangeTicket: typeof exchangePairingTicket
   registerDeviceKey: typeof registerFreshMobileDeviceKey
   activateDeviceKey: typeof activateHostDeviceKey
+  noteOrigin: (publicKey: string) => Promise<void>
   now: () => number
   platform: string
 }
@@ -84,12 +86,12 @@ const defaultDependencies: Dependencies = {
   exchangeTicket: exchangePairingTicket,
   registerDeviceKey: registerFreshMobileDeviceKey,
   activateDeviceKey: activateHostDeviceKey,
+  noteOrigin: countAsPairedByCode,
   now: Date.now,
   platform: Platform.OS
 }
 
-// How long a new scan lets a previous attempt's recovery publish a committed
-// install before the new journal supersedes it.
+// How long a new scan lets a previous attempt's recovery publish its install before the new journal supersedes it.
 const PENDING_RECOVERY_WAIT_MS = 8_000
 
 export function startPreProfilePairing(args: {
@@ -169,6 +171,7 @@ async function runPairing(
   onJournalSaved: (journalId: string) => void
 ): Promise<{ hostId: string }> {
   assertMobilePairingOffer(offer)
+  await dependencies.noteOrigin(offer.publicKeyB64)
   const now = dependencies.now()
   // Use the preserved host id for every artifact so re-pairing updates one card (STA-1840).
   const { id: hostId, name: hostName } = await dependencies.resolveHostIdentity(
@@ -199,7 +202,6 @@ async function runPairing(
     options: { ...connectOptions, onLog: attributePairingLogPath('direct', connectOptions?.onLog) },
     track: (client) => clients.add(client)
   })
-  const candidates = direct.candidates
   const log = createPairingRelayLogger(connectOptions?.onLog)
   if (journal) {
     log(
@@ -235,9 +237,9 @@ async function runPairing(
       onLog: attributePairingLogPath('relay', connectOptions?.onLog)
     })
     clients.add(relayClient)
-    candidates.push({ path: 'relay', client: relayClient })
+    direct.candidates.push({ path: 'relay', client: relayClient })
   }
-  const winner = await racePairingWithLastResort(candidates, direct.lastResort, isDisposed)
+  const winner = await racePairingWithLastResort(direct.candidates, direct.lastResort, isDisposed)
   log('success', 'Pairing path selected', `winner: ${winner.path}`)
   onProgress()
   assertPairingActive(isDisposed)

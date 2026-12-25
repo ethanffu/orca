@@ -138,10 +138,16 @@ export function createServicePhoneAccount(serviceUrl: string): PhoneAccount {
     const ended = [...current.ended, ...replaced]
     const kept =
       !overtaken &&
-      (await store.change({ attempt: null, ended, ...(signedIn && { session }) }).then(
-        () => true,
-        () => false
-      ))
+      (await store
+        .change({
+          attempt: null,
+          ended,
+          ...(signedIn && { session, signInOver: current.signInOver || replaced.length > 0 })
+        })
+        .then(
+          () => true,
+          () => false
+        ))
     if (!signedIn) {
       return session
     }
@@ -158,7 +164,9 @@ export function createServicePhoneAccount(serviceUrl: string): PhoneAccount {
     const { current } = store
     const ended = gone ? current.ended : [...current.ended, session.refreshToken]
     const isCurrent = current.session === session
-    const written = store.change({ ended, ...(isCurrent ? { session: null } : {}) }).catch(() => {})
+    const written = store
+      .change({ ended, ...(isCurrent ? { session: null, signInOver: true } : {}) })
+      .catch(() => {})
     void written.then(reportEnded)
     return written
   }
@@ -172,7 +180,8 @@ export function createServicePhoneAccount(serviceUrl: string): PhoneAccount {
     if (!after || after === 'unavailable' || store.current.session !== before) {
       return
     }
-    await store.change({ session: after === 'ended' ? null : after }).catch(() => {})
+    const change = after === 'ended' ? { session: null, signInOver: true } : { session: after }
+    await store.change(change).catch(() => {})
     if (after === 'ended') {
       open = true
       show()
@@ -279,6 +288,11 @@ export function createServicePhoneAccount(serviceUrl: string): PhoneAccount {
         await Promise.all([store.change({ attempt: null }).catch(() => {}), signOut()])
       }
     },
+    signInMark: () => ({
+      current: store.current.session?.phoneKey.publicKeyB64 ?? null,
+      over: store.current.signInOver
+    }),
+    clearedUp: () => store.change({ signInOver: false }),
     ...phoneAccountDeletion(service, store, freshToken, signOut)
   }
 }
