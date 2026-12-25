@@ -1,4 +1,3 @@
-import type { Ref } from 'react'
 import { Check, ChevronLeft, ChevronRight, MessageCircleQuestionMark, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useTranslate, type Translate } from '@/i18n/use-translate'
@@ -30,7 +29,6 @@ export type NativeChatQuestionStep = { answered: boolean }
 
 /** The card's band: what is being asked, where in a multi-step card, and fold/cancel. */
 export function NativeChatQuestionCardHeader({
-  ref,
   steps,
   index,
   icon,
@@ -41,7 +39,6 @@ export function NativeChatQuestionCardHeader({
   onCollapse,
   onCancel
 }: {
-  ref?: Ref<HTMLDivElement>
   steps: readonly NativeChatQuestionStep[]
   index: number
   icon: boolean
@@ -59,7 +56,6 @@ export function NativeChatQuestionCardHeader({
   const hasActions = total > 1 || Boolean(onCollapse) || Boolean(onCancel)
   return (
     <div
-      ref={ref}
       data-native-chat-dock-pinned
       // Its icon buttons take the options' focus outline, not the shared ring.
       className="@container/question-header flex min-h-9 shrink-0 items-start gap-1.5 bg-primary/9 py-2 pr-1.5 pl-3.5 text-xs text-foreground [&_button:focus-visible]:ring-0 [&_button:focus-visible]:outline-2 [&_button:focus-visible]:outline-offset-2 [&_button:focus-visible]:outline-foreground/45 [&_button:focus-visible]:outline-solid"

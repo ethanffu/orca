@@ -1,5 +1,5 @@
 import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
-import { useId, type Ref } from 'react'
+import { useId, type RefObject } from 'react'
 import { Check, Pencil } from 'lucide-react'
 import { cn } from '@/lib/class-names'
 import { isMacPlatform } from '../pane/routing/native-chat-shortcut'
@@ -41,7 +41,7 @@ export function NativeChatQuestionAnswerField({
   /** The card has no options, so opening it focuses this field. */
   takesFocus: boolean
   placeholder: string
-  inputRef?: Ref<HTMLTextAreaElement>
+  inputRef?: RefObject<HTMLTextAreaElement | null>
   onChange: (value: string) => void
   onPointerChoose: () => void
   onEnter: () => void
