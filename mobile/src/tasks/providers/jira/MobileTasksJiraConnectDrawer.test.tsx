@@ -10,7 +10,11 @@ import {
   type TrackerAccountBinding
 } from '../../task-list/tracker-account-host'
 import { renderMobileTasksJiraConnectDrawer } from './MobileTasksJiraConnectDrawer'
-import { jiraAccountConnect } from './mobile-jira-operations'
+import { readJiraConnection, saveJiraAccount } from './jira-mobile-connection'
+
+vi.mock('../../../components/sheets/ConfirmModal', () => ({
+  ConfirmModal: (props: Record<string, unknown>) => createElement('ConfirmModal', props)
+}))
 
 vi.mock('react-native', () => ({
   StyleSheet: { create: (styles: unknown) => styles, hairlineWidth: 1 },
@@ -66,6 +70,9 @@ function syntheticDesktop(state: { trackerAccountHost: string }) {
       if (method === 'settings.get') {
         return reply({ settings: { trackerAccountHost: state.trackerAccountHost } })
       }
+      if (method === 'jira.status') {
+        return reply({ connected: true, sites: [] })
+      }
       return reply({ ok: true })
     }),
     subscribe: vi.fn(() => () => {}),
@@ -99,18 +106,19 @@ type DrawerHarness = {
   bindingRef: { current: TrackerAccountBinding | null }
 }
 
-function makeModel(state: DrawerHarness, onConnect?: (pending: Promise<void>) => void) {
-  const connectJiraAccount = (args: {
-    siteUrl: string
-    email: string
-    apiToken: string
-  }): Promise<void> => {
+type Save = ReturnType<typeof saveJiraAccount>
+
+function makeModel(state: DrawerHarness, onConnect?: (pending: Save) => void) {
+  const refreshJiraConnection = async (target = state.client) => {
+    await readJiraConnection(target)
+  }
+  const connectJiraAccount = (args: { siteUrl: string; email: string; apiToken: string }): Save => {
     const pending = (async () => {
       const target = await trackerAccountWriteClient(state.bindingRef, state.client, {
         pairedHostId: state.hostId,
         hostCapabilities: CAPS
       })
-      await jiraAccountConnect.request(target, { ...args, authType: 'cloud' })
+      return saveJiraAccount(target, args, () => refreshJiraConnection(target))
     })()
     onConnect?.(pending)
     return pending
@@ -123,6 +131,7 @@ function makeModel(state: DrawerHarness, onConnect?: (pending: Promise<void>) =>
     showJiraConnect: state.showJiraConnect,
     taskUiReady: state.taskUiReady,
     connectJiraAccount,
+    refreshJiraConnection,
     setShowJiraConnect: (next: boolean | ((current: boolean) => boolean)) => {
       state.showJiraConnect = typeof next === 'function' ? next(state.showJiraConnect) : next
     },
@@ -154,6 +163,70 @@ function draftValues(renderer: ReactTestRenderer): string[] {
 }
 
 describe('MobileTasksJiraConnectDrawer paired-host setup guard', () => {
+  it('retires the draft after an acknowledged save and only checks status on retry', async () => {
+    const { client, sent } = syntheticDesktop({ trackerAccountHost: 'runtime:server-a' })
+    const send = client.sendRequest
+    client.sendRequest = async (...args) => {
+      const reply = await send(...args)
+      if (args[0] === 'jira.status') {
+        throw new Error('Offline')
+      }
+      return reply
+    }
+    const state: DrawerHarness = {
+      hostId: 'desktop-a',
+      client,
+      showJiraConnect: true,
+      taskUiReady: true,
+      jiraConnectSupported: true,
+      screenError: '',
+      bindingRef: { current: bindTrackerAccount(client, CAPS, 'desktop-a') }
+    }
+    let pending!: Save
+    act(() => {
+      tree = create(
+        renderMobileTasksJiraConnectDrawer(
+          makeModel(state, (p) => {
+            pending = p
+          })
+        )
+      )
+    })
+    fillDraft(tree!)
+    await act(async () => {
+      sheetHeader(tree!).props.trailing.onPress()
+      await expect(pending).resolves.toMatchObject({ kind: 'saved-refresh-failed' })
+    })
+    expect(state.showJiraConnect).toBe(false)
+    expect(state.bindingRef.current).toBeNull()
+    expect(draftValues(tree!)).toEqual(['', '', ''])
+    act(() => {
+      tree!.update(renderMobileTasksJiraConnectDrawer(makeModel(state)))
+    })
+    await act(async () => {
+      tree!.root.find((node) => String(node.type) === 'ConfirmModal').props.onConfirm()
+    })
+    expect(sent.filter((call) => call.method !== 'settings.get')).toEqual([
+      { method: 'jira.connect', executionHost: 'runtime:server-a' },
+      { method: 'jira.status', executionHost: 'runtime:server-a' },
+      { method: 'jira.status', executionHost: 'runtime:server-a' }
+    ])
+  })
+
+  it('does not report a saved account when the connect reply was lost', async () => {
+    const { client } = syntheticDesktop({ trackerAccountHost: 'local' })
+    client.sendRequest = async () => {
+      throw new Error('Lost reply')
+    }
+    await expect(
+      saveJiraAccount(
+        client,
+        { siteUrl: 'example.invalid', email: '', apiToken: 'dummy' },
+        async () => {}
+      )
+    ).rejects.toThrow('Lost reply')
+  })
+
   it('discards the draft immediately when paired-host context switches even while kept hydration leaves taskUiReady true', () => {
     const hostA = syntheticDesktop({ trackerAccountHost: 'runtime:server-a' })
     const hostB = syntheticDesktop({ trackerAccountHost: 'local' })
@@ -195,7 +268,7 @@ describe('MobileTasksJiraConnectDrawer paired-host setup guard', () => {
       bindingRef: { current: bindTrackerAccount(hostA.client, CAPS, 'desktop-a') }
     }
 
-    let lastConnect: Promise<void> | null = null
+    let lastConnect: Save | null = null
     act(() => {
       tree = create(
         renderMobileTasksJiraConnectDrawer(
@@ -237,7 +310,10 @@ describe('MobileTasksJiraConnectDrawer paired-host setup guard', () => {
       sheetHeader(tree!).props.trailing.onPress()
       await lastConnect
     })
-    expect(hostA.sent.at(-1)).toEqual({ method: 'jira.connect', executionHost: 'local' })
+    expect(hostA.sent.slice(-2)).toEqual([
+      { method: 'jira.connect', executionHost: 'local' },
+      { method: 'jira.status', executionHost: 'local' }
+    ])
     expect(harness.showJiraConnect).toBe(false)
   })
 
