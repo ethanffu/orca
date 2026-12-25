@@ -28,8 +28,13 @@ type State = {
 type Patch = (p: Partial<Ui>) => void
 const INIT_UI: Ui = { past: false, peek: false, canPeek: true, maxCopyH: 90, hasDraft: false }
 const NO_FOCUS: FocusSnap = { origin: 'other', sel: null, opt: -1 }
-const getTa = (dom: Dom | null) =>
-  dom?.surf.querySelector<HTMLTextAreaElement>('[data-native-chat-answer-field]') ?? null
+const activeAnswerField = (surf: HTMLElement): HTMLTextAreaElement | null => {
+  const el = document.activeElement
+  if (!(el instanceof HTMLTextAreaElement)) {
+    return null
+  }
+  return el.hasAttribute('data-native-chat-answer-field') && surf.contains(el) ? el : null
+}
 const getSel = (ta: HTMLTextAreaElement): Sel => ({
   start: ta.selectionStart ?? ta.value.length,
   end: ta.selectionEnd ?? ta.value.length,
@@ -54,9 +59,8 @@ function syncPast(s: State, patch: Patch): void {
   }
 }
 
-function reframeOrJump(s: State, patch: Patch, overlayH: number, allowFallback: boolean): void {
-  const ta = getTa(s.dom)
-  if (!s.dom || !ta || !s.ui.past) {
+function reframeOrJump(s: State, ta: HTMLTextAreaElement, patch: Patch, h: number, fb: boolean) {
+  if (!s.dom || !s.ui.past) {
     return
   }
   const { sr } = s.dom
@@ -64,7 +68,7 @@ function reframeOrJump(s: State, patch: Patch, overlayH: number, allowFallback: 
   if (
     tr.height <= 0 ||
     srr.height <= 0 ||
-    (tr.top >= srr.top + overlayH + 6 && tr.bottom <= srr.bottom - 6)
+    (tr.top >= srr.top + h + 6 && tr.bottom <= srr.bottom - 6)
   ) {
     return
   }
@@ -85,10 +89,10 @@ function reframeOrJump(s: State, patch: Patch, overlayH: number, allowFallback: 
   } finally {
     mirror.remove()
   }
-  if (caretTop < sr.scrollTop + overlayH + 6) {
-    const req = Math.max(0, caretTop - overlayH - 8)
+  if (caretTop < sr.scrollTop + h + 6) {
+    const req = Math.max(0, caretTop - h - 8)
     if (req <= s.thresholdPx + 2) {
-      if (allowFallback) {
+      if (fb) {
         jumpToHeader(s, patch, 'textarea', sel)
       }
       return
@@ -99,16 +103,15 @@ function reframeOrJump(s: State, patch: Patch, overlayH: number, allowFallback: 
   }
 }
 
-function jumpToHeader(s: State, patch: Patch, origin: Origin, explicitSel?: Sel | null): void {
+function jumpToHeader(s: State, patch: Patch, origin: Origin, sel: Sel | null): void {
   if (!s.dom) {
     return
   }
-  const ta = getTa(s.dom)
   const rows = s.dom.card?.querySelectorAll<HTMLButtonElement>('[data-native-chat-question-option]')
   s.draft = {
     scrollTop: s.dom.sr.scrollTop,
     origin,
-    sel: explicitSel !== undefined ? explicitSel : ta ? getSel(ta) : null,
+    sel,
     opt: Array.from(rows ?? []).findIndex((r) => r.contains(document.activeElement))
   }
   s.pending = 'back'
@@ -132,12 +135,12 @@ function syncGeometry(s: State, overlayEl: HTMLDivElement | null, patch: Patch):
     (ph > 0 && h < ph) || (pw > 0 && w !== pw) || (s.ui.peek && pcap > 0 && cap > pcap)
   const capOrModeChanged = cap !== s.ui.maxCopyH || (s.ui.peek && !canPeek)
   patch({ canPeek, maxCopyH: cap, peek: canPeek && s.ui.peek })
-  const ta = getTa(s.dom)
-  if (s.ui.past && threatened && ta && document.activeElement === ta) {
+  const ta = s.ui.past && threatened ? activeAnswerField(s.dom.surf) : null
+  if (ta) {
     if (capOrModeChanged) {
       s.pending = 'resize'
     } else if (overlayEl) {
-      reframeOrJump(s, patch, overlayEl.offsetHeight, s.ui.peek)
+      reframeOrJump(s, ta, patch, overlayEl.offsetHeight, s.ui.peek)
     }
   }
   s.prev = [w, h, cap]
@@ -148,30 +151,27 @@ function returnOverlayToDraft(s: State, patch: Patch): void {
   if (!s.draft || !s.dom) {
     return
   }
-  const { scrollTop, origin, sel, opt } = s.draft
-  s.dom.sr.scrollTop = scrollTop
-  s.focus = { origin, sel, opt }
+  const d = s.draft
+  s.dom.sr.scrollTop = d.scrollTop
+  s.focus = d
   s.draft = null
   s.pending = 'return'
-  patch({ past: scrollTop > s.thresholdPx, hasDraft: false })
+  patch({ past: d.scrollTop > s.thresholdPx, hasDraft: false })
 }
 
 function toggleOverlayPeek(s: State, overlayEl: HTMLDivElement | null, patch: Patch): void {
-  if (s.ui.peek) {
-    s.pending = 'close'
-    patch({ peek: false })
-    return
-  }
   if (!s.dom) {
     return
   }
-  const ta = getTa(s.dom)
   const active = document.activeElement
-  const origin: Origin =
-    ta && active === ta ? 'textarea' : overlayEl?.contains(active) ? 'trigger' : 'other'
+  const ta = activeAnswerField(s.dom.surf)
+  const origin: Origin = ta ? 'textarea' : overlayEl?.contains(active) ? 'trigger' : 'other'
   const sel = ta ? getSel(ta) : null
   s.focus = { origin, sel, opt: -1 }
-  if (!s.ui.canPeek) {
+  if (s.ui.peek) {
+    s.pending = 'close'
+    patch({ peek: false })
+  } else if (!s.ui.canPeek) {
     jumpToHeader(s, patch, origin, sel)
   } else {
     s.pending = 'open'
@@ -187,31 +187,35 @@ function runPostCommit(
   triggerEl: HTMLButtonElement | null,
   backBtnEl: HTMLButtonElement | null
 ): void {
-  const ta = getTa(s.dom)
   if (action === 'back') {
     focusEl(backBtnEl)
   } else if (action === 'resize') {
-    if (s.ui.past && ta && document.activeElement === ta && overlayH > 0) {
-      reframeOrJump(s, patch, overlayH, s.ui.peek)
+    const ta = s.dom && s.ui.past && overlayH > 0 ? activeAnswerField(s.dom.surf) : null
+    if (ta) {
+      reframeOrJump(s, ta, patch, overlayH, s.ui.peek)
     }
-  } else if (s.focus.origin === 'textarea' && ta) {
-    focusEl(ta)
-    if (s.focus.sel) {
-      ta.setSelectionRange(s.focus.sel.start, s.focus.sel.end, s.focus.sel.dir)
-    }
-    if (s.ui.past && overlayH > 0) {
-      reframeOrJump(s, patch, overlayH, action === 'open')
-    }
-  } else if (
-    action === 'open' ||
-    (s.ui.past && (action === 'close' || s.focus.origin === 'trigger'))
-  ) {
-    focusEl(triggerEl ?? s.dom?.card)
   } else {
-    const rows = s.dom?.card?.querySelectorAll<HTMLButtonElement>(
-      '[data-native-chat-question-option]'
-    )
-    focusEl((s.focus.opt >= 0 ? rows?.[s.focus.opt] : null) ?? s.dom?.card)
+    const ta =
+      s.focus.origin === 'textarea' && s.dom
+        ? (activeAnswerField(s.dom.surf) ??
+          s.dom.surf.querySelector<HTMLTextAreaElement>('[data-native-chat-answer-field]'))
+        : null
+    if (ta) {
+      focusEl(ta)
+      if (s.focus.sel) {
+        ta.setSelectionRange(s.focus.sel.start, s.focus.sel.end, s.focus.sel.dir)
+      }
+      if (s.ui.past && overlayH > 0) {
+        reframeOrJump(s, ta, patch, overlayH, action === 'open')
+      }
+    } else if (action === 'open' || (s.ui.past && s.focus.origin === 'trigger')) {
+      focusEl(triggerEl ?? s.dom?.card)
+    } else if (action === 'return') {
+      const rows = s.dom?.card?.querySelectorAll<HTMLButtonElement>(
+        '[data-native-chat-question-option]'
+      )
+      focusEl((s.focus.opt >= 0 ? rows?.[s.focus.opt] : null) ?? s.dom?.card)
+    }
   }
 }
 
@@ -284,15 +288,13 @@ export function NativeChatQuestionContextOverlay(props: {
         ? { surf, sr, hdr, card: surf.closest<HTMLElement>('[data-native-chat-question-card]') }
         : null
     setBackSlotEl(surf?.querySelector<HTMLElement>('[data-native-chat-question-back-slot]') ?? null)
-    let obs: ResizeObserver | null = null
+    const obs =
+      sr && hdr && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onGeometry) : null
     if (sr && hdr) {
       onGeometry()
       sr.addEventListener('scroll', onScroll, { passive: true })
-      if (typeof ResizeObserver !== 'undefined') {
-        obs = new ResizeObserver(onGeometry)
-        obs.observe(hdr)
-        obs.observe(sr)
-      }
+      obs?.observe(hdr)
+      obs?.observe(sr)
     }
     return () => {
       onEscapeRef.current = null
@@ -311,13 +313,12 @@ export function NativeChatQuestionContextOverlay(props: {
     if (s.dom) {
       s.dom.sr.style.scrollPaddingTop = ui.past && h > 0 ? `${h + 6}px` : ''
     }
-    const action = s.pending
-    if (!action) {
-      return
+    if (s.pending) {
+      const action = s.pending
+      s.pending = null
+      runPostCommit(action, s, patch, h, triggerRef.current, backBtnRef.current)
+      s.focus = { ...s.focus, opt: -1 }
     }
-    s.pending = null
-    runPostCommit(action, s, patch, h, triggerRef.current, backBtnRef.current)
-    s.focus = { ...s.focus, opt: -1 }
   })
   useLayoutEffect(() => onPostCommit(), [ui])
   const question = props.prompt.questions[stepIndex]?.question ?? ''

@@ -308,19 +308,24 @@ describe('NativeChatQuestionContextOverlay', () => {
     const ta = container.querySelector<HTMLTextAreaElement>('textarea')!
     act(() => ta.focus())
 
+    const surf = container.querySelector<HTMLElement>('.native-chat-question-card-surface')!
+    const querySpy = vi.spyOn(surf, 'querySelector')
     const createElSpy = vi.spyOn(document, 'createElement')
     state.srHeight = 200
     fireResize(scrollEl, headerEl, state)
     expect(createElSpy).not.toHaveBeenCalled()
+    expect(querySpy).not.toHaveBeenCalled()
 
     act(() => {
       scrollEl.scrollTop = 120
       scrollEl.dispatchEvent(new Event('scroll'))
     })
     createElSpy.mockClear()
+    querySpy.mockClear()
     state.srHeight = 240
     fireResize(scrollEl, headerEl, state)
     expect(createElSpy).not.toHaveBeenCalled()
+    expect(querySpy).not.toHaveBeenCalled()
 
     act(() => {
       getByRole(container, 'button', { name: 'Full' }).click()
@@ -376,6 +381,12 @@ describe('NativeChatQuestionContextOverlay', () => {
     pressKey({ key: 'Escape' }, lessBtn)
     expect(document.activeElement).toBe(getByRole(container, 'button', { name: 'Full' }))
 
+    const surf = container.querySelector<HTMLElement>('.native-chat-question-card-surface')!
+    const querySpy = vi.spyOn(surf, 'querySelector')
+    state.srWidth = 360
+    fireResize(scrollEl, headerEl, state)
+    expect(querySpy).not.toHaveBeenCalled()
+
     state.srHeight = 130
     fireResize(scrollEl, headerEl, state)
     const qBtn = getByRole(container, 'button', { name: 'Question' })
@@ -388,6 +399,73 @@ describe('NativeChatQuestionContextOverlay', () => {
     pressKey({ key: 'Escape' }, backBtn)
     expect(document.activeElement).toBe(getByRole(container, 'button', { name: 'Question' }))
     expect(onAnswer).not.toHaveBeenCalled()
+  })
+
+  it('preserves live edits, caret, and unrelated focus when closing Full via Escape or Less', () => {
+    renderCard({
+      prompt: {
+        questions: [
+          {
+            question: 'Explain the migration plan and rollback checks.',
+            multiSelect: false,
+            options: [{ label: 'Option A' }]
+          }
+        ]
+      },
+      freeTextInputs: [{ multiline: true }]
+    })
+    const { scrollEl } = setupOverlayGeometry({
+      headerH: 140,
+      srWidth: 420,
+      srHeight: 200,
+      expandedOverlayH: 72,
+      caretOffsetTop: 260
+    })
+    const ta = container.querySelector<HTMLTextAreaElement>('textarea')!
+    const setValue = (next: string, start: number, end = start): void => {
+      act(() => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+        setter.call(ta, next)
+        ta.dispatchEvent(new Event('input', { bubbles: true }))
+        ta.setSelectionRange(start, end)
+      })
+    }
+    setValue('Hello world suffix', 6, 11)
+    act(() => {
+      ta.focus()
+      scrollEl.scrollTop = 200
+      scrollEl.dispatchEvent(new Event('scroll'))
+    })
+    // Open Full with 5-char selection, replace with 1 char, then close via Escape.
+    act(() => getByRole(container, 'button', { name: 'Full' }).click())
+    expect(getByRole(container, 'button', { name: 'Less' })).toBeTruthy()
+    setValue('Hello X suffix', 7, 7)
+    pressKey({ key: 'Escape' }, ta)
+    expect(document.activeElement).toBe(ta)
+    expect([ta.selectionStart, ta.selectionEnd]).toEqual([7, 7])
+    expect(ta.value).toBe('Hello X suffix')
+
+    // Keyboard-open Full, then focus and edit textarea, then close via Less.
+    const fullBtn = getByRole(container, 'button', { name: 'Full' })
+    act(() => {
+      fullBtn.focus()
+      fullBtn.click()
+    })
+    act(() => ta.focus())
+    setValue('Hello XY suffix', 8, 8)
+    act(() => getByRole(container, 'button', { name: 'Less' }).click())
+    expect(document.activeElement).toBe(ta)
+    expect([ta.selectionStart, ta.selectionEnd]).toEqual([8, 8])
+    expect(ta.value).toBe('Hello XY suffix')
+
+    // Respect a surviving unrelated focused control on close.
+    act(() => getByRole(container, 'button', { name: 'Full' }).click())
+    const optionBtn = container.querySelector<HTMLButtonElement>(
+      '[data-native-chat-question-option]'
+    )!
+    act(() => optionBtn.focus())
+    pressKey({ key: 'Escape' }, optionBtn)
+    expect(document.activeElement).toBe(optionBtn)
   })
 
   it('preserves selection on wrapper pointerdown and submits multiline only on Cmd/Ctrl+Enter', () => {
